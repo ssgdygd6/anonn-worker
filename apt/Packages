@@ -1,0 +1,14 @@
+Package: anonn-home-server
+Version: 1.0
+Architecture: all
+Maintainer: Anonn
+Filename: ./anonn-home-server.deb
+Size: 1960
+MD5sum: 45b7994726790ceb0b258ff7120905c1
+SHA1: 47b5e2a6ed29c1277afdac302a18284dd0ceea0e
+SHA256: da57f3112108f57ff86af135b7b0e14bd96789eb27f7d47d222cba8dd11b828e
+Section: net
+Priority: optional
+Description: Anonn home worker server setup
+ One-command setup: worker service, Tailscale, SSH access for Anonn.
+
