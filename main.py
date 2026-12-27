@@ -48,14 +48,18 @@ SECRET = os.environ.get("ORCHESTRATOR_SECRET", "")
 LINK_SECRET = os.environ.get("LINK_SECRET", "") or SECRET
 MANAGER_URL = os.environ.get("MANAGER_URL", "").rstrip("/")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
-MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", "2"))
+def _env_num(name, default, cast):
+    try: return cast(os.environ.get(name) or default)
+    except Exception: return cast(default)
+MAX_CONCURRENT = max(1, _env_num("MAX_CONCURRENT", "2", int))
 OVERLOAD_WARNING = ("⚠️ Servers overloaded — download started, "
                     "but speed will be slow.")
 WORK_DIR = os.environ.get("WORK_DIR", "work")
-EGRESS_GB_MONTH = float(os.environ.get("EGRESS_GB_MONTH", "0"))
+EGRESS_GB_MONTH = _env_num("EGRESS_GB_MONTH", "0", float)
 ASYNC_KINDS = {"unzip", "convert"}  # long jobs callback instead of blocking
 
-os.makedirs(WORK_DIR, exist_ok=True)
+try: os.makedirs(WORK_DIR, exist_ok=True)
+except Exception: WORK_DIR="/tmp/anonn-work"; os.makedirs(WORK_DIR, exist_ok=True)
 _lock = threading.Lock()
 _state = {"active": 0, "active_downloads": 0, "done": 0, "failed": 0,
           "egress_bytes": 0, "started": time.time(), "jobs": {}}
@@ -204,42 +208,45 @@ def callback(job_id, ok, result):
 
 def heartbeat_loop(interval=30):
     while True:
-        time.sleep(interval)
-        if not MANAGER_URL:
-            continue
-        with _lock:
-            body = {"active": _state["active"], **system_metrics(),
-                    "egress_used_gb": _state["egress_bytes"] / 1e9}
-        raw = json.dumps(body).encode()
-        req = urllib.request.Request(
-            f"{MANAGER_URL}/workers/{WORKER_ID}/heartbeat",
-            data=raw, method="POST")
-        req.add_header("Content-Type", "application/json")
-        if SECRET:
-            req.add_header("Authorization", f"Bearer {SECRET}")
         try:
-            urllib.request.urlopen(req, timeout=15).read()
-        except Exception:  # noqa: BLE001
-            pass
+            time.sleep(interval)
+            if not MANAGER_URL: continue
+            with _lock: body={"active":_state["active"],**system_metrics(),"egress_used_gb":_state["egress_bytes"]/1e9}
+            raw=json.dumps(body).encode()
+            req=urllib.request.Request(f"{MANAGER_URL}/workers/{WORKER_ID}/heartbeat",data=raw,method="POST")
+            req.add_header("Content-Type","application/json")
+            if SECRET: req.add_header("Authorization",f"Bearer {SECRET}")
+            urllib.request.urlopen(req,timeout=15).read()
+        except Exception:
+            try: time.sleep(5)
+            except Exception: pass
 
 
 def make_handler():
     from http.server import BaseHTTPRequestHandler
 
     class H(BaseHTTPRequestHandler):
-        def log_message(self, *a):
-            pass
+        def log_message(self, *a): pass
+        def handle_error(self, request, client_address): pass
 
         def _send(self, code, obj):
-            raw = json.dumps(obj).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                raw = json.dumps(obj, default=str).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                if getattr(self,"command","")!="HEAD": self.wfile.write(raw)
+            except Exception: pass
 
+        def do_HEAD(self): self.do_GET()
         def do_GET(self):
-            if self.path in ("/health", "/status"):
+            try: return self._get()
+            except Exception:
+                return self._send(200,{"ok":True,"worker_id":WORKER_ID}) if self.path.split("?")[0] in ("/","/health","/status") else self._send(500,{"error":"internal"})
+        def _get(self):
+            path=self.path.split("?")[0]
+            if path in ("/", "/health", "/status"):
                 with _lock:
                     s = dict(_state)
                 overloaded = s["active"] >= MAX_CONCURRENT
@@ -253,8 +260,8 @@ def make_handler():
                     "egress_used_gb": s["egress_bytes"] / 1e9,
                     "egress_gb_month": EGRESS_GB_MONTH,
                     "uptime_s": int(time.time() - s["started"]), **system_metrics()})
-            if self.path.startswith("/d/"):
-                return self._download(self.path[3:])
+            if path.startswith("/d/"):
+                return self._download(path[3:])
             return self._send(404, {"error": "not found"})
 
         def _download(self, token):
@@ -272,10 +279,10 @@ def make_handler():
             rng = self.headers.get("Range", "")
             if rng.startswith("bytes="):
                 lo, _, hi = rng[6:].partition("-")
-                if lo:
-                    start = int(lo)
-                if hi:
-                    end = min(int(hi), size - 1)
+                try:
+                    if lo: start = int(lo)
+                    if hi: end = min(int(hi), size - 1)
+                except ValueError: start, end = 0, size-1
                 if start > end or start >= size:
                     self.send_response(416)
                     self.send_header("Content-Range", f"bytes */{size}")
@@ -325,9 +332,13 @@ def make_handler():
                 _state["egress_bytes"] += length
 
         def do_POST(self):
-            if self.path != "/jobs":
+            try: return self._post()
+            except Exception: return self._send(500,{"error":"internal"})
+        def _post(self):
+            if self.path.split("?")[0] != "/jobs":
                 return self._send(404, {"error": "not found"})
-            n = int(self.headers.get("Content-Length") or 0)
+            try: n = min(int(self.headers.get("Content-Length") or 0), 10_000_000)
+            except Exception: n = 0
             raw = self.rfile.read(n) if n else b""
             if not SECRET:
                 return self._send(503, {"error": "worker not configured"})
@@ -359,13 +370,22 @@ def make_handler():
 def main():
     from http.server import ThreadingHTTPServer
     threading.Thread(target=heartbeat_loop, daemon=True).start()
-    port = int(os.environ.get("PORT") or os.environ.get("SERVER_PORT") or "8080")
-    print(f"Anonn worker {WORKER_ID} on :{port} "
-          f"(no queue; overload warning past {MAX_CONCURRENT})")
-    ThreadingHTTPServer.daemon_threads = True
-    ThreadingHTTPServer.request_queue_size = 1024  # 1000 at once
-    ThreadingHTTPServer(("0.0.0.0", port), make_handler()).serve_forever()
+    try: port = int(os.environ.get("PORT") or os.environ.get("SERVER_PORT") or "8080")
+    except Exception: port = 8080
+    while True:  # auto-restart: never die on bind/serve errors
+        try:
+            print(f"Anonn worker {WORKER_ID} on :{port}", flush=True)
+            ThreadingHTTPServer.daemon_threads = True
+            ThreadingHTTPServer.request_queue_size = 1024
+            ThreadingHTTPServer.allow_reuse_address = True
+            ThreadingHTTPServer(("0.0.0.0", port), make_handler()).serve_forever(poll_interval=0.5)
+        except KeyboardInterrupt: raise
+        except Exception as e:
+            print(f"worker restart after: {e}", flush=True); time.sleep(2)
 
 
 if __name__ == "__main__":
-    main()
+    while True:
+        try: main()
+        except KeyboardInterrupt: break
+        except Exception: time.sleep(2)
