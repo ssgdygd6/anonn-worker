@@ -1,6 +1,5 @@
-FROM python:3.12-alpine
+FROM python:3.12-slim
 WORKDIR /app
-COPY main.py .
-ENV PORT=8000
-EXPOSE 8000
-CMD ["python","main.py"]
+COPY main.py app.py ./
+ENV WORK_DIR=/tmp/work
+CMD ["python3","main.py"]
