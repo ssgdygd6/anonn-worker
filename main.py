@@ -105,7 +105,15 @@ def _cgroup_limits():
             except Exception: pass
         if out["mem_limit_mb"]:
             cur=_read_file(d+"/memory.current")
-            try: out["mem_used_mb"]=int(cur)//(1024*1024)
+            try:
+                used=int(cur)
+                # memory.current includes page cache; subtract
+                # inactive_file for the real working set.
+                stat=_read_file(d+"/memory.stat") or ""
+                for line in stat.splitlines():
+                    if line.startswith("inactive_file "):
+                        used-=int(line.split()[1]); break
+                out["mem_used_mb"]=max(0,used)//(1024*1024)
             except Exception: pass
         raw=_read_file(d+"/cpu.max")
         if raw:
@@ -131,7 +139,13 @@ def _cgroup_limits():
             except Exception: pass
             if out["mem_limit_mb"]:
                 cur=_read_file(d+"/memory.usage_in_bytes")
-                try: out["mem_used_mb"]=int(cur)//(1024*1024)
+                try:
+                    used=int(cur)
+                    stat=_read_file(d+"/memory.stat") or ""
+                    for line in stat.splitlines():
+                        if line.startswith("total_inactive_file "):
+                            used-=int(line.split()[1]); break
+                    out["mem_used_mb"]=max(0,used)//(1024*1024)
                 except Exception: pass
                 break
     if out["cpu_cores"] is None:
