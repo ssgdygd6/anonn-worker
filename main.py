@@ -133,8 +133,11 @@ def _tg_range_chunks(meta, start, length):
         async def go():
             from telethon import TelegramClient
             from telethon.sessions import StringSession
-            sess = os.environ.get("TELEGRAM_SESSION_FILE") or (
-                "bot.session" if os.path.exists("bot.session") else None)
+            # Separate session for File Link token: reusing Unzip
+            # bot.session with a different token fails on persistent FS.
+            sess = "fl_bot.session" if os.environ.get("FILE_LINK_BOT_TOKEN") else (
+                os.environ.get("TELEGRAM_SESSION_FILE") or (
+                "bot.session" if os.path.exists("bot.session") else None))
             client = TelegramClient(sess or StringSession(),
                                     api_id, api_hash)
             await client.start(bot_token=token)
