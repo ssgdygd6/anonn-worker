@@ -69,7 +69,7 @@ def system_metrics():
     """Cheap live CPU/RAM/GPU for the owner Servers view.
     CPU = 1-min loadavg / cores; RAM from /proc/meminfo; GPU only
     if nvidia-smi exists (free hosts usually: none -> None)."""
-    m={"cpu_pct":None,"ram_used_mb":None,"ram_total_mb":None,"gpu_pct":None}
+    m={"cpu_pct":None,"ram_used_mb":None,"ram_total_mb":None,"gpu_pct":None,"disk_free_gb":None,"disk_total_gb":None}
     try: m["cpu_pct"]=round(min(100,os.getloadavg()[0]/max(1,os.cpu_count() or 1)*100),1)
     except Exception: pass
     try:
@@ -82,7 +82,7 @@ def system_metrics():
         out=subprocess.run(["nvidia-smi","--query-gpu=utilization.gpu","--format=csv,noheader,nounits"],capture_output=True,text=True,timeout=2)
         if out.returncode==0 and out.stdout.strip(): m["gpu_pct"]=float(out.stdout.splitlines()[0])
     except Exception: pass
-    return m
+    import shutil; u=shutil.disk_usage("/"); m["disk_free_gb"]=round(u.free/1e9,1); m["disk_total_gb"]=round(u.total/1e9,1); return m
 
 def sign(secret, raw):
     return hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
