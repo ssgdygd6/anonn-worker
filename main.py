@@ -235,8 +235,20 @@ def system_metrics():
     cap_disk=_env_num("DISK_TOTAL_GB","0",float)
     if cap_disk:
         m["disk_total_gb"]=cap_disk
-        if m["disk_free_gb"] is not None:
-            m["disk_free_gb"]=round(min(m["disk_free_gb"],cap_disk),1)
+        # Free within our quota = cap - what our own work dirs use.
+        # (Host fs free is meaningless on shared boxes; claiming the
+        # full cap free would be a wrong report once files land.)
+        used=0; seen=0
+        roots=[WORK_DIR]+[p for p in __import__("glob").glob("/tmp/anonn-*")]
+        for root in roots:
+            for dirpath,dirnames,filenames in os.walk(root):
+                for fn in filenames:
+                    seen+=1
+                    if seen>20000: break
+                    try: used+=os.path.getsize(os.path.join(dirpath,fn))
+                    except Exception: pass
+                if seen>20000: break
+        m["disk_free_gb"]=round(max(0.0,cap_disk-used/1e9),1)
     return m
 
 def sign(secret, raw):
