@@ -247,6 +247,8 @@ def classify_7z_failure(output, password_supplied):
             else "password_required"
     if "encrypted" in low and not password_supplied:
         return "password_required"
+    if "enter password" in low and not password_supplied:
+        return "password_required"
     if ("cannot open the file as archive" in low
             or "is not archive" in low or "unexpected end" in low
             or "crc failed" in low or "data error" in low
@@ -259,15 +261,16 @@ def run_7z(args, password=None, timeout=3600, monitor_dir=None,
            limits_exempt=False, max_extracted_bytes=0):
     """Run 7z, optionally with a password that NEVER touches argv
     (visible in `ps` to other host users), logs, or the returned
-    output. Bare `-p` makes 7z prompt; we answer on a pty with echo
+    output. 7z prompts on the tty; we answer on a pty with echo
     disabled (covers stdin- and tty-reading builds). While it runs,
     the output tree is polled: extracted-size / file-count caps kill
     the process mid-write, so a zip bomb cannot fill the disk first
     and get rejected after. Returns (returncode, scrubbed_output)."""
     cmd = list(args)
-    if password:
-        idx = cmd.index("--") if "--" in cmd else len(cmd)
-        cmd.insert(idx, "-p")  # bare -p = prompt, no password in argv
+    # No -p flag at all: bare `-p` means EMPTY password in p7zip (no
+    # prompt, instant "Wrong password"). Without it, 7z prompts
+    # "Enter password" on the tty and we answer on the pty — the
+    # password never touches argv. Verified vs real 7z 23.01.
     cap = int(max_extracted_bytes or 0) or EXTRACT_MAX_BYTES
     if monitor_dir and not cap:
         # No explicit cap: disk itself is the hard ceiling.
@@ -288,11 +291,9 @@ def run_7z(args, password=None, timeout=3600, monitor_dir=None,
             close_fds=True, start_new_session=True)
         os.close(slave)
         slave = None
-        # Input queue holds the line until 7z prompts; echo is off.
-        try:
-            os.write(master, (str(password) + "\n").encode())
-        except OSError:
-            pass
+        # Do NOT pre-type: real 7z flushes the tty input queue when it
+        # prompts, discarding a password written before the prompt.
+        # Answer only after the prompt text appears (see read loop).
         fd = master
     else:
         proc = subprocess.Popen(
@@ -303,6 +304,9 @@ def run_7z(args, password=None, timeout=3600, monitor_dir=None,
     import select as _select
     buf, deadline, last_poll = b"", time.time() + timeout, 0.0
     failure = None
+    pw_sent = not password
+    pw_deadline = time.time() + 5.0  # fallback if prompt text differs
+    pw_answers, pw_answer_at, pw_buf_len = 0, 0.0, -1
     try:
         while True:
             r, _, _ = _select.select([fd], [], [], 0.2)
@@ -315,6 +319,41 @@ def run_7z(args, password=None, timeout=3600, monitor_dir=None,
                     buf = (buf + chunk)[-200000:]
                 elif proc.poll() is not None:
                     break
+            if pw_sent and password and \
+                    buf.lower().count(b"enter password") >= 2:
+                # 7z re-prompts after a wrong password; answering
+                # again loops forever. Fail fast as password_wrong.
+                failure = JobError("password_wrong")
+                break
+            if not pw_sent and (b"enter password" in buf.lower()
+                                or time.time() > pw_deadline):
+                # Brief delay: answering the instant the prompt text
+                # arrives races 7z switching the tty to raw mode,
+                # which flushes our input (flaky hang, verified).
+                time.sleep(0.3)
+                try:
+                    # CR, not LF: 7z reads the tty in raw mode and
+                    # LF alone hangs it (verified vs real 7z).
+                    os.write(master, (str(password) + "\r").encode())
+                except OSError:
+                    pass
+                pw_sent = True
+                pw_answers, pw_answer_at, pw_buf_len = \
+                    1, time.time(), len(buf)
+            elif (pw_sent and password and pw_answers < 3
+                    and len(buf) == pw_buf_len
+                    and time.time() - pw_answer_at > 3.0
+                    and proc.poll() is None):
+                # Answer was flushed/discarded and 7z still waits at
+                # the first prompt with zero output since: answer
+                # again. (Wrong password re-prompts instead, caught
+                # above; accepted password produces output.)
+                try:
+                    os.write(master, (str(password) + "\r").encode())
+                except OSError:
+                    pass
+                pw_answers += 1
+                pw_answer_at = time.time()
             if proc.poll() is not None:
                 # drain whatever is left, then finish
                 try:
