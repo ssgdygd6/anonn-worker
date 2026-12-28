@@ -19,7 +19,16 @@ Env:
     MANAGER_URL          optional, for heartbeat + async callbacks
     PUBLIC_BASE_URL      this worker's public https URL (download links)
     PORT                 default 8080
-    MAX_CONCURRENT       default 2 (512MB hosts: 2, Modal: 20)
+    MAX_CONCURRENT       default 1 (Oracle/tiny: 1, Altare: 2,
+                         Modal: 4). Hard cap for standalone/remote
+                         extracts (429 server_busy past it; the bot
+                         queues), soft overload flag elsewhere.
+    EXTRACT_MAX_FILES    default 20000 (owner/admin exempt flag)
+    EXTRACT_MAX_DEPTH    default 32    EXTRACT_MAX_RATIO default 500
+    EXTRACT_MAX_BYTES    extracted-size cap, 0 = disk-bound
+    DISK_TOTAL_GB        quota cap for honest disk-free reporting
+    DISK_RESERVE_MB      default 32 kept free on every job
+    EXTRACT_HARD_CAP     default 1; 0 disables (transition only)
     WORK_DIR             job scratch dir, default ./work
     EGRESS_GB_MONTH      monthly cap for self-reporting, 0 = unknown
 
@@ -31,6 +40,18 @@ Endpoints:
                          and callback the Manager when done.
     GET  /d/<token>      direct download, Range supported, 24h expiry;
                          expired -> 410 {"error":"link expired"}
+    POST /standalone-extract  Bearer auth; worker downloads from
+                         Telegram, previews/extracts (password in
+                         payload OK: pty prompt, never argv/logs),
+                         uploads, cleans up. job_id deduped: a retry
+                         never double-uploads.
+    POST /remote-extract raw archive body, Bearer auth, optional
+                         X-Archive-Password (base64) + X-Selected.
+    Every failure is structured {error,category,cause,refundable,
+    retryable}: server-caused (server_failure/server_busy/disk_full/
+    timeout) refunds + retries elsewhere; user-caused (bad_archive/
+    password_wrong/password_required/zip_bomb/too_many_files/
+    unsafe_path) does not.
 """
 import hashlib
 import hmac
@@ -52,7 +73,7 @@ PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
 def _env_num(name, default, cast):
     try: return cast(os.environ.get(name) or default)
     except Exception: return cast(default)
-MAX_CONCURRENT = max(1, _env_num("MAX_CONCURRENT", "2", int))
+MAX_CONCURRENT = max(1, _env_num("MAX_CONCURRENT", "1", int))
 OVERLOAD_WARNING = ("⚠️ Servers overloaded — download started, "
                     "but speed will be slow.")
 WORK_DIR = os.environ.get("WORK_DIR", "work")
@@ -62,7 +83,8 @@ ASYNC_KINDS = {"unzip", "convert"}  # long jobs callback instead of blocking
 try: os.makedirs(WORK_DIR, exist_ok=True)
 except Exception: WORK_DIR="/tmp/anonn-work"; os.makedirs(WORK_DIR, exist_ok=True)
 _lock = threading.Lock()
-_state = {"active": 0, "active_downloads": 0, "done": 0, "failed": 0,
+_state = {"active": 0, "active_downloads": 0, "active_extracts": 0,
+          "done": 0, "failed": 0,
           "egress_bytes": 0, "started": time.time(), "jobs": {}}
 
 
@@ -276,6 +298,504 @@ def _safe_join(base, name):
     return path
 
 
+# ==== Anonn worker safety core =====================================
+# KEEP IN SYNC: anonn-worker-deploy/main.py, anonn-worker-deploy/
+# standalone.py and anonn-manager/worker_template/{worker,standalone}.py
+# carry this same block (each host gets single files, no shared pkg).
+#
+# Error categories let the bot refund correctly:
+#   cause=server -> our fault, refundable, retry elsewhere is sane
+#   cause=user   -> archive/password problem, not refundable
+#   cause=none   -> duplicate/cancelled bookkeeping, bot decides
+import re as _re
+
+ERROR_INFO = {
+    "server_failure": ("server", True, "Server problem — please retry."),
+    "server_busy": ("server", True, "Server busy — retrying elsewhere."),
+    "disk_full": ("server", True,
+                  "Server storage is full — retrying elsewhere."),
+    "timeout": ("server", True, "Server timed out — please retry."),
+    "bad_archive": ("user", False, "Archive is damaged or unsupported."),
+    "password_wrong": ("user", False, "Wrong password."),
+    "password_required": ("user", False, "Archive needs a password."),
+    "zip_bomb": ("user", False,
+                 "Archive expands too much — blocked for safety."),
+    "too_many_files": ("user", False, "Archive has too many files."),
+    "unsafe_path": ("user", False,
+                    "Archive contains unsafe file paths."),
+    "cancelled": ("none", False, "Cancelled."),
+    "duplicate": ("none", False, "Already running."),
+}
+
+
+class JobError(Exception):
+    """Structured job failure: category + cause + refundable + plain
+    user-facing message. Never put a password in the message."""
+
+    def __init__(self, category, message=None):
+        self.category = category if category in ERROR_INFO \
+            else "server_failure"
+        self.cause, self.refundable, plain = ERROR_INFO[self.category]
+        super().__init__(message or plain)
+
+    def as_dict(self):
+        return {"ok": False, "error": str(self),
+                "category": self.category, "cause": self.cause,
+                "refundable": self.refundable,
+                "retryable": self.cause == "server"}
+
+
+def _scrub(text, password):
+    text = str(text or "")
+    if password:
+        text = text.replace(str(password), "***")
+    return text
+
+
+def error_dict(exc, password=None):
+    if isinstance(exc, JobError):
+        d = exc.as_dict()
+        d["error"] = _scrub(d["error"], password)[:300]
+        return d
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return JobError("timeout").as_dict()
+    d = JobError("server_failure").as_dict()
+    d["error"] = _scrub(exc, password)[:300] or d["error"]
+    return d
+
+
+def _safety_env(name, default, cast):
+    try:
+        return cast(os.environ.get(name) or default)
+    except Exception:
+        return cast(default)
+
+
+# Caps (payload flag limits_exempt=True for owner/admin skips the
+# count/depth/ratio caps; disk + extracted-size hard caps always apply
+# so an exempt job still cannot fill the disk).
+EXTRACT_MAX_FILES = _safety_env("EXTRACT_MAX_FILES", "20000", int)
+EXTRACT_MAX_DEPTH = _safety_env("EXTRACT_MAX_DEPTH", "32", int)
+EXTRACT_MAX_RATIO = _safety_env("EXTRACT_MAX_RATIO", "500", float)
+EXTRACT_RATIO_MIN_BYTES = _safety_env(
+    "EXTRACT_RATIO_MIN_BYTES", str(256 * 1024 * 1024), int)
+EXTRACT_MAX_BYTES = _safety_env("EXTRACT_MAX_BYTES", "0", int)  # 0=disk
+DISK_RESERVE_BYTES = _safety_env("DISK_RESERVE_MB", "32", int) * 1024 * 1024
+
+
+def check_entry_name(name, limits_exempt=False):
+    """Reject ../ traversal, absolute paths, drive letters, NUL.
+    Returns the normalised relative path."""
+    raw = str(name or "")
+    if not raw or "\x00" in raw:
+        raise JobError("unsafe_path")
+    norm = raw.replace("\\", "/")
+    if norm.startswith("/") or _re.match(r"^[A-Za-z]:", norm):
+        raise JobError("unsafe_path")
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts) or not parts:
+        raise JobError("unsafe_path")
+    if not limits_exempt and len(parts) > EXTRACT_MAX_DEPTH:
+        raise JobError("too_many_files",
+                       "Archive folders are nested too deep.")
+    return "/".join(parts)
+
+
+def validate_entries(entries, archive_bytes=0, limits_exempt=False,
+                     max_extracted_bytes=0):
+    """Preview-time safety gate: traversal, symlinks, file count,
+    nesting depth, extracted-size cap, absurd compression ratio."""
+    files = [e for e in entries if not e.get("is_dir")]
+    if not limits_exempt and len(files) > EXTRACT_MAX_FILES:
+        raise JobError("too_many_files")
+    total = 0
+    for e in entries:
+        check_entry_name(e.get("name"), limits_exempt)
+        if e.get("symlink"):
+            raise JobError("unsafe_path",
+                           "Archive contains symbolic links.")
+        if e.get("hardlink"):
+            check_entry_name(e["hardlink"], limits_exempt)
+        total += max(0, int(e.get("size") or 0))
+    cap = int(max_extracted_bytes or 0) or EXTRACT_MAX_BYTES
+    if cap and total > cap:
+        raise JobError("zip_bomb")
+    if (not limits_exempt and archive_bytes
+            and total > EXTRACT_RATIO_MIN_BYTES
+            and total / max(1, archive_bytes) > EXTRACT_MAX_RATIO):
+        raise JobError("zip_bomb")
+    return {"file_count": len(files), "total_extracted_bytes": total}
+
+
+def _work_usage_bytes():
+    roots = []
+    wd = globals().get("WORK_DIR")
+    if wd:
+        roots.append(wd)
+    roots += [p for p in __import__("glob").glob("/tmp/anonn-*")]
+    used, seen = 0, 0
+    for root in roots:
+        for dirpath, _dirs, filenames in os.walk(root):
+            for fn in filenames:
+                seen += 1
+                if seen > 20000:
+                    return used
+                try:
+                    used += os.path.getsize(os.path.join(dirpath, fn))
+                except OSError:
+                    pass
+    return used
+
+
+def disk_free_bytes(path="."):
+    """Real free bytes for THIS worker: filesystem free, capped by
+    the DISK_TOTAL_GB quota env when set (shared-host fs free is
+    meaningless; quota minus our own work-dir usage is honest)."""
+    try:
+        free = shutil.disk_usage(path).free
+    except OSError:
+        free = 0
+    cap_gb = _safety_env("DISK_TOTAL_GB", "0", float)
+    if cap_gb:
+        free = min(free, max(0, int(cap_gb * 1e9) - _work_usage_bytes()))
+    return free
+
+
+def ensure_disk(needed_bytes, path="."):
+    """Archive + expected extracted must fit with reserve left,
+    else a plain disk_full (routing can retry on a bigger server)."""
+    needed = int(needed_bytes or 0)
+    if needed and needed + DISK_RESERVE_BYTES > disk_free_bytes(path):
+        raise JobError("disk_full")
+
+
+def _tree_usage(dest):
+    count, total = 0, 0
+    for dirpath, _dirs, filenames in os.walk(dest):
+        for fn in filenames:
+            count += 1
+            try:
+                total += os.path.getsize(os.path.join(dirpath, fn))
+            except OSError:
+                pass
+    return count, total
+
+
+def scan_extracted(dest, limits_exempt=False, max_extracted_bytes=0):
+    """Post-extract gate: no symlink dirs/files, no hardlink to
+    outside the tree (nlink > copies inside tree = external target,
+    reading it would leak host files), count/size caps re-checked.
+    Returns sorted output file paths."""
+    outputs, inodes = [], {}
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(dest):
+        for d in dirnames:
+            if os.path.islink(os.path.join(dirpath, d)):
+                raise JobError("unsafe_path",
+                               "Archive contains symbolic links.")
+        for fn in filenames:
+            path = os.path.join(dirpath, fn)
+            if os.path.islink(path):
+                raise JobError("unsafe_path",
+                               "Archive contains symbolic links.")
+            st = os.lstat(path)
+            total += st.st_size
+            outputs.append(path)
+            key = (st.st_dev, st.st_ino)
+            nlink, seen = inodes.get(key, (st.st_nlink, 0))
+            inodes[key] = (nlink, seen + 1)
+    for nlink, seen in inodes.values():
+        if nlink > seen:
+            raise JobError("unsafe_path",
+                           "Archive contains unsafe hard links.")
+    if not limits_exempt and len(outputs) > EXTRACT_MAX_FILES:
+        raise JobError("too_many_files")
+    cap = int(max_extracted_bytes or 0) or EXTRACT_MAX_BYTES
+    if cap and total > cap:
+        raise JobError("zip_bomb")
+    return sorted(outputs)
+
+
+def classify_7z_failure(output, password_supplied):
+    low = (output or "").lower()
+    if "no space left" in low:
+        return "disk_full"
+    if ("wrong password" in low or "can not open encrypted" in low
+            or "data error in encrypted" in low
+            or "headers error" in low and "encrypt" in low):
+        return "password_wrong" if password_supplied \
+            else "password_required"
+    if "encrypted" in low and not password_supplied:
+        return "password_required"
+    if ("cannot open the file as archive" in low
+            or "is not archive" in low or "unexpected end" in low
+            or "crc failed" in low or "data error" in low
+            or "unsupported method" in low):
+        return "bad_archive"
+    return "server_failure"
+
+
+def run_7z(args, password=None, timeout=3600, monitor_dir=None,
+           limits_exempt=False, max_extracted_bytes=0):
+    """Run 7z, optionally with a password that NEVER touches argv
+    (visible in `ps` to other host users), logs, or the returned
+    output. Bare `-p` makes 7z prompt; we answer on a pty with echo
+    disabled (covers stdin- and tty-reading builds). While it runs,
+    the output tree is polled: extracted-size / file-count caps kill
+    the process mid-write, so a zip bomb cannot fill the disk first
+    and get rejected after. Returns (returncode, scrubbed_output)."""
+    cmd = list(args)
+    if password:
+        idx = cmd.index("--") if "--" in cmd else len(cmd)
+        cmd.insert(idx, "-p")  # bare -p = prompt, no password in argv
+    cap = int(max_extracted_bytes or 0) or EXTRACT_MAX_BYTES
+    if monitor_dir and not cap:
+        # No explicit cap: disk itself is the hard ceiling.
+        cap = max(0, disk_free_bytes(monitor_dir) - DISK_RESERVE_BYTES)
+    master = slave = None
+    if password:
+        import pty as _pty
+        import termios as _termios
+        master, slave = _pty.openpty()
+        try:
+            attrs = _termios.tcgetattr(slave)
+            attrs[3] &= ~_termios.ECHO
+            _termios.tcsetattr(slave, _termios.TCSANOW, attrs)
+        except Exception:
+            pass
+        proc = subprocess.Popen(
+            cmd, stdin=slave, stdout=slave, stderr=slave,
+            close_fds=True, start_new_session=True)
+        os.close(slave)
+        slave = None
+        # Input queue holds the line until 7z prompts; echo is off.
+        try:
+            os.write(master, (str(password) + "\n").encode())
+        except OSError:
+            pass
+        fd = master
+    else:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, close_fds=True,
+            start_new_session=True)
+        fd = proc.stdout.fileno()
+    import select as _select
+    buf, deadline, last_poll = b"", time.time() + timeout, 0.0
+    failure = None
+    try:
+        while True:
+            r, _, _ = _select.select([fd], [], [], 0.2)
+            if r:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    buf = (buf + chunk)[-200000:]
+                elif proc.poll() is not None:
+                    break
+            if proc.poll() is not None:
+                # drain whatever is left, then finish
+                try:
+                    while True:
+                        r, _, _ = _select.select([fd], [], [], 0.1)
+                        if not r:
+                            break
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        buf = (buf + chunk)[-200000:]
+                except OSError:
+                    pass
+                break
+            now = time.time()
+            if now > deadline:
+                failure = JobError("timeout")
+                break
+            if monitor_dir and now - last_poll >= 1.0:
+                last_poll = now
+                count, total = _tree_usage(monitor_dir)
+                if cap and total > cap:
+                    failure = JobError("zip_bomb")
+                    break
+                if not limits_exempt and count > EXTRACT_MAX_FILES:
+                    failure = JobError("too_many_files")
+                    break
+    finally:
+        if failure is not None or proc.poll() is None:
+            try:
+                os.killpg(proc.pid, 9)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+        if master is not None:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+        elif proc.stdout:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+    if failure is not None:
+        raise failure
+    out = _scrub(buf.decode("utf-8", "replace"), password)
+    return proc.returncode, out
+
+
+def list_archive(seven, src, password=None, timeout=1800):
+    """7z -slt listing -> entries [{name,size,encrypted,is_dir,
+    symlink,hardlink}]. Password (header-encrypted archives) goes
+    through run_7z's pty prompt, never argv."""
+    rc, out = run_7z([seven, "l", "-slt", "--", src],
+                     password=password, timeout=timeout)
+    if rc != 0:
+        raise JobError(classify_7z_failure(out, bool(password)))
+    entries, cur, in_files = [], {}, False
+    for line in out.splitlines():
+        if line.strip() == "----------":
+            in_files = True
+            continue
+        if not in_files:
+            continue
+        if not line.strip():
+            if cur.get("name"):
+                entries.append(cur)
+            cur = {}
+            continue
+        key, sep, val = line.partition(" = ")
+        if not sep:
+            continue
+        val = val.strip()
+        if key == "Path":
+            if cur.get("name"):
+                entries.append(cur)
+            cur = {"name": val, "size": 0, "encrypted": False,
+                   "is_dir": False, "symlink": False, "hardlink": None}
+        elif key == "Size" and cur:
+            try:
+                cur["size"] = int(val)
+            except ValueError:
+                pass
+        elif key == "Encrypted" and cur:
+            cur["encrypted"] = val == "+"
+        elif key == "Folder" and cur:
+            cur["is_dir"] = val == "+"
+        elif key == "Symbolic Link" and cur and val:
+            cur["symlink"] = True
+        elif key == "Hard Link" and cur and val:
+            cur["hardlink"] = val
+        elif key == "Attributes" and cur:
+            if _re.match(r"l[rwxstST-]{9}$", val):
+                cur["symlink"] = True
+            if val.startswith("D") and "A" not in val:
+                cur["is_dir"] = cur["is_dir"] or val == "D"
+    if cur.get("name"):
+        entries.append(cur)
+    if not entries:
+        # No separator in output (odd build): fall back to filtering
+        # the archive's own header block by basename.
+        entries = [e for e in entries
+                   if e["name"] != os.path.basename(src)]
+    return entries
+
+
+def extract_archive(seven, src, dest, password=None, selected=None,
+                    limits_exempt=False, max_extracted_bytes=0,
+                    timeout=3600):
+    """Validate-then-extract with caps enforced while writing.
+    Caller validates entries + disk first (preview gate); this
+    re-checks selected names and scans the result for links."""
+    os.makedirs(dest, exist_ok=True)
+    cmd = [seven, "x", "-y", f"-o{dest}", "--", src]
+    for name in (selected or []):
+        check_entry_name(name, limits_exempt)
+        if str(name).startswith("-"):
+            # Could be parsed as a 7z switch; full extract still works.
+            raise JobError("unsafe_path")
+        cmd.append(name)
+    rc, out = run_7z(cmd, password=password, timeout=timeout,
+                     monitor_dir=dest, limits_exempt=limits_exempt,
+                     max_extracted_bytes=max_extracted_bytes)
+    if rc != 0:
+        raise JobError(classify_7z_failure(out, bool(password)))
+    return scan_extracted(dest, limits_exempt, max_extracted_bytes)
+# ==== end safety core ==============================================
+
+
+# ---------- idempotent job registry (no double-delivery) ----------
+_registry = {}  # job_id -> {status: running|done, result, ts}
+
+
+def _registry_prune():
+    now = time.time()
+    for k in [k for k, v in _registry.items()
+              if now - v["ts"] > 24 * 3600]:
+        del _registry[k]
+    while len(_registry) > 500:
+        _registry.pop(next(iter(_registry)), None)
+
+
+def registry_begin(job_id):
+    """None = you own this job, run it. Dict = duplicate: either
+    still running or the cached finished result (never re-run)."""
+    if not job_id:
+        return None
+    with _lock:
+        _registry_prune()
+        seen = _registry.get(str(job_id))
+        if seen:
+            return seen
+        _registry[str(job_id)] = {"status": "running", "result": None,
+                                  "ts": time.time()}
+        return None
+
+
+def registry_finish(job_id, result):
+    if not job_id:
+        return
+    with _lock:
+        _registry[str(job_id)] = {"status": "done", "result": result,
+                                  "ts": time.time()}
+
+
+def registry_release(job_id):
+    """Clean failure (nothing delivered): free the claim so a retry
+    with the same job_id can actually run. Success, partial
+    delivery and timeout stay cached — re-running those could
+    double-upload."""
+    if job_id:
+        with _lock:
+            _registry.pop(str(job_id), None)
+
+
+def _extract_slot_acquire():
+    """Hard cap for extract work (MAX_CONCURRENT per server class:
+    Oracle/tiny 1, Altare 2, Modal 4). False = at capacity."""
+    hard = os.environ.get("EXTRACT_HARD_CAP", "1") != "0"
+    with _lock:
+        if hard and _state["active_extracts"] >= MAX_CONCURRENT:
+            return False
+        _state["active"] += 1
+        _state["active_extracts"] += 1
+        return True
+
+
+def _extract_slot_release(ok):
+    with _lock:
+        _state["active"] = max(0, _state["active"] - 1)
+        _state["active_extracts"] = max(0, _state["active_extracts"] - 1)
+        _state["done" if ok else "failed"] += 1
+
+
 # ---------- job handlers: add real bot work here ----------
 
 def _tg_range_chunks(meta, start, length):
@@ -349,14 +869,32 @@ def handle_download(job):
     os.makedirs(dest, exist_ok=True)
     name = os.path.basename(payload.get("filename") or "file.bin")
     path = os.path.join(dest, name)
-    if payload.get("file_path"):
-        shutil.copyfile(payload["file_path"], path)
-    elif payload.get("source_url"):
-        with urllib.request.urlopen(payload["source_url"], timeout=600) as r, \
-                open(path, "wb") as f:
-            shutil.copyfileobj(r, f, 1024 * 1024)
-    else:
-        raise ValueError("download job needs file_path or source_url")
+    try:
+        ensure_disk(int(payload.get("size_bytes")
+                        or job.get("size_bytes") or 0), dest)
+        if payload.get("file_path"):
+            ensure_disk(os.path.getsize(payload["file_path"]), dest)
+            shutil.copyfile(payload["file_path"], path)
+        elif payload.get("source_url"):
+            written = 0
+            with urllib.request.urlopen(payload["source_url"],
+                                        timeout=600) as r, \
+                    open(path, "wb") as f:
+                while True:
+                    chunk = r.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written + DISK_RESERVE_BYTES > \
+                            disk_free_bytes(dest) + written:
+                        raise JobError("disk_full")
+                    f.write(chunk)
+        else:
+            raise JobError("bad_archive",
+                           "download job needs file_path or source_url")
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
     with _lock:
         _state["jobs"][job["job_id"]] = path
     token = job.get("link_token") or ""
@@ -365,25 +903,109 @@ def handle_download(job):
 
 
 def handle_unzip(job):
-    """Payload: {file_path, password?}. Lists + extracts safely
-    (zip-slip guarded). Real bot wires Telegram in/out around this."""
+    """Payload: {file_path, password?, selected?, limits_exempt?,
+    max_extracted_bytes?}. Preview-validates (traversal/symlink/
+    count/depth/ratio/size caps), disk-checks, extracts with caps
+    enforced while writing, scans for link escapes. Password goes
+    to zipfile pwd / 7z pty prompt — never argv or logs. Outputs
+    stay for serving on success; the folder is removed on failure."""
+    import stat as _stat
     payload = job.get("payload", {})
     src = payload["file_path"]
+    password = payload.get("password") or None
+    limits_exempt = bool(payload.get("limits_exempt")
+                         or payload.get("owner_admin_exempt"))
+    max_extracted = int(payload.get("max_extracted_bytes") or 0)
     dest = _safe_join(WORK_DIR, job["job_id"] + "-out")
     os.makedirs(dest, exist_ok=True)
-    names = []
-    with zipfile.ZipFile(src) as z:
-        for info in z.infolist():
-            target = _safe_join(dest, info.filename)  # raises on ../
-            if info.is_dir():
-                os.makedirs(target, exist_ok=True)
-                continue
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with z.open(info, pwd=(payload.get("password") or "").encode()
-                        or None) as r, open(target, "wb") as f:
-                shutil.copyfileobj(r, f, 1024 * 1024)
-            names.append(info.filename)
-    return {"extracted": names, "count": len(names)}
+    try:
+        archive_bytes = os.path.getsize(src)
+        if zipfile.is_zipfile(src):
+            with zipfile.ZipFile(src) as z:
+                entries = []
+                for info in z.infolist():
+                    mode = (info.external_attr >> 16) & 0xFFFF
+                    entries.append({
+                        "name": info.filename, "size": info.file_size,
+                        "is_dir": info.is_dir(),
+                        "encrypted": bool(info.flag_bits & 0x1),
+                        "symlink": _stat.S_ISLNK(mode) if mode else False,
+                        "hardlink": None})
+                info_v = validate_entries(entries, archive_bytes,
+                                          limits_exempt, max_extracted)
+                selected = payload.get("selected")
+                need = sum(e["size"] for e in entries
+                           if not e["is_dir"] and (not selected
+                                                   or e["name"] in selected))
+                if any(e["encrypted"] for e in entries) and not password:
+                    raise JobError("password_required")
+                ensure_disk(need, dest)
+                cap = max_extracted or EXTRACT_MAX_BYTES or need
+                written, names = 0, []
+                for info in z.infolist():
+                    if selected and info.filename not in selected:
+                        continue
+                    target = _safe_join(
+                        dest, check_entry_name(info.filename,
+                                               limits_exempt))
+                    if info.is_dir():
+                        os.makedirs(target, exist_ok=True)
+                        continue
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    try:
+                        reader = z.open(
+                            info, pwd=password.encode()
+                            if password else None)
+                    except RuntimeError as e:
+                        raise JobError(
+                            "password_wrong" if "password" in str(e).lower()
+                            else "bad_archive") from None
+                    with reader as r, open(target, "wb") as f:
+                        while True:
+                            chunk = r.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if cap and written > cap:
+                                raise JobError("zip_bomb")
+                            f.write(chunk)
+                    names.append(info.filename)
+            scan_extracted(dest, limits_exempt, max_extracted)
+            return {"extracted": names, "count": len(names), **info_v}
+        seven = shutil.which("7z") or shutil.which("7zz")
+        if not seven:
+            raise JobError("bad_archive")
+        entries = list_archive(seven, src, password=password)
+        info_v = validate_entries(entries, archive_bytes,
+                                  limits_exempt, max_extracted)
+        if any(e.get("encrypted") for e in entries) and not password:
+            raise JobError("password_required")
+        ensure_disk(info_v["total_extracted_bytes"], dest)
+        outputs = extract_archive(
+            seven, src, dest, password=password,
+            selected=payload.get("selected"),
+            limits_exempt=limits_exempt,
+            max_extracted_bytes=max_extracted
+            or info_v["total_extracted_bytes"])
+        names = [os.path.relpath(o, dest) for o in outputs]
+        return {"extracted": names, "count": len(names), **info_v}
+    except JobError:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    except zipfile.BadZipFile:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise JobError("bad_archive") from None
+    except RuntimeError as e:
+        shutil.rmtree(dest, ignore_errors=True)
+        if "password" in str(e).lower() or "encrypted" in str(e).lower():
+            raise JobError("password_wrong" if password
+                           else "password_required") from None
+        raise JobError("bad_archive") from None
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    finally:
+        password = None
 
 
 HANDLERS = {"generic": handle_echo, "quote": handle_echo,
@@ -392,10 +1014,18 @@ HANDLERS = {"generic": handle_echo, "quote": handle_echo,
 
 
 def run_job(job):
-    """Start NOW, always. Past MAX_CONCURRENT the job is flagged
-    overloaded + warning instead of waiting in a queue; handlers
-    stream in bounded chunks so parallel jobs share bandwidth/CPU
-    (slower each) rather than piling up memory."""
+    """Start NOW, always (generic/download path; extract endpoints
+    hard-cap separately). Past MAX_CONCURRENT the job is flagged
+    overloaded + warning instead of waiting in a queue. Idempotent:
+    a repeated job_id/idempotency_key returns the running marker or
+    cached result instead of running (and delivering) twice."""
+    job_id = job.get("job_id") or job.get("idempotency_key")
+    seen = registry_begin(job_id)
+    if seen is not None:
+        if seen["status"] == "done":
+            return {**(seen["result"] or {}), "duplicate": True}
+        return {"status": "accepted", "duplicate": True,
+                "job_id": job_id}
     handler = HANDLERS.get(job.get("kind"), handle_echo)
     with _lock:
         overloaded = _state["active"] >= MAX_CONCURRENT
@@ -407,14 +1037,17 @@ def run_job(job):
         if isinstance(result, dict):
             result = {**result, "overloaded": overloaded,
                       "warning": OVERLOAD_WARNING if overloaded else None}
+        registry_finish(job_id, result if isinstance(result, dict)
+                        else {"result": result})
         return result
-    except Exception:
+    except BaseException as e:
         with _lock:
             _state["failed"] += 1
+        registry_release(job_id)
         raise
     finally:
         with _lock:
-            _state["active"] -= 1
+            _state["active"] = max(0, _state["active"] - 1)
 
 
 def callback(job_id, ok, result):
@@ -486,7 +1119,12 @@ def make_handler():
                     "done": s["done"], "failed": s["failed"],
                     "egress_used_gb": s["egress_bytes"] / 1e9,
                     "egress_gb_month": EGRESS_GB_MONTH,
-                    "uptime_s": int(time.time() - s["started"]), **system_metrics()})
+                    "uptime_s": int(time.time() - s["started"]),
+                    "active_extracts": s["active_extracts"],
+                    "standalone_capable": True,
+                    "password_standalone": True,
+                    "error_categories": sorted(ERROR_INFO),
+                    **system_metrics()})
             if path.startswith("/fl/"):
                 return self._file_link_download(path[4:])
             if path.startswith("/d/") and "/" in path[3:]:
@@ -805,23 +1443,34 @@ def make_handler():
                 job = json.loads(raw or b"{}")
             except ValueError:
                 return self._send(400, {"error": "bad json"})
+            pw = (job.get("payload") or {}).get("password")
             if job.get("kind") in ASYNC_KINDS and MANAGER_URL:
                 def work():
                     try:
                         callback(job["job_id"], True, run_job(job))
                     except Exception as e:  # noqa: BLE001
-                        callback(job["job_id"], False, {"error": str(e)})
+                        callback(job["job_id"], False, error_dict(e, pw))
                 threading.Thread(target=work, daemon=True).start()
                 return self._send(202, {"status": "accepted",
                                         "job_id": job.get("job_id")})
             try:
                 return self._send(200, run_job(job))
             except Exception as e:  # noqa: BLE001
-                return self._send(500, {"error": str(e)})
+                d = error_dict(e, pw)
+                code = {"disk_full": 507, "timeout": 504,
+                        "server_busy": 429}.get(
+                            d["category"],
+                            422 if d["cause"] == "user" else 500)
+                return self._send(code, d)
 
         def _standalone_extract(self):
-            # Worker does everything: Telegram download/extract/upload.
-            import subprocess, tempfile
+            # Worker does everything: Telegram download/preview/
+            # extract/upload. Payload may carry `password` (sent by
+            # the bot only to this selected worker, Bearer auth);
+            # standalone.py passes it to 7z via pty prompt, never
+            # argv/logs, and deletes the job file after reading it.
+            # job_id deduped + extract hard cap: retries never
+            # double-upload, tiny servers never take a 2nd extract.
             if not SECRET or not hmac.compare_digest(
                     f"Bearer {SECRET}",
                     self.headers.get("Authorization", "")):
@@ -832,13 +1481,35 @@ def make_handler():
             except Exception:
                 n = 0
             raw = self.rfile.read(n) if n else b"{}"
+            try:
+                payload = json.loads(raw or b"{}")
+            except ValueError:
+                return self._send(400, error_dict(
+                    JobError("bad_archive", "bad json")))
+            job_id = payload.get("job_id") or payload.get(
+                "idempotency_key")
+            seen = registry_begin(job_id)
+            if seen is not None:
+                if seen["status"] == "done":
+                    return self._send(200, {**(seen["result"] or {}),
+                                            "duplicate": True})
+                return self._send(409, {**JobError("duplicate").as_dict(),
+                                        "status": "running",
+                                        "duplicate": True})
             script = os.path.join(os.path.dirname(
                 os.path.abspath(__file__)), "standalone.py")
             if not os.path.isfile(script):
-                return self._send(501, {"error": "standalone not installed"})
-            with _lock:
-                _state["active"] += 1
+                registry_release(job_id)
+                return self._send(501, error_dict(JobError(
+                    "server_failure", "standalone not installed")))
+            if not _extract_slot_acquire():
+                # Not a failure of the job: release the dedupe claim
+                # so the bot's retry (here or elsewhere) can run it.
+                with _lock:
+                    _registry.pop(str(job_id), None)
+                return self._send(429, JobError("server_busy").as_dict())
             tmp = None
+            ok = False
             try:
                 fd, tmp = tempfile.mkstemp(dir=WORK_DIR, suffix=".json")
                 with os.fdopen(fd, "wb") as f:
@@ -849,25 +1520,44 @@ def make_handler():
                 lines = [l for l in r.stdout.strip().splitlines() if l]
                 result = json.loads(lines[-1]) if lines else {}
                 if r.returncode == 0 and result.get("ok"):
-                    with _lock:
-                        _state["done"] += 1
+                    ok = True
+                    registry_finish(job_id, result)
                     return self._send(200, result)
-                with _lock:
-                    _state["failed"] += 1
-                return self._send(422, result or
-                                  {"error": r.stderr[-300:]})
+                result = result or error_dict(JobError(
+                    "server_failure", (r.stderr or "")[-200:]))
+                if "category" not in result:
+                    result = {**error_dict(JobError("server_failure")),
+                              **result}
+                if result.get("partial") or \
+                        result.get("category") == "timeout":
+                    registry_finish(job_id, result)
+                else:
+                    registry_release(job_id)
+                code = {"disk_full": 507, "timeout": 504,
+                        "server_busy": 429}.get(
+                            result.get("category"),
+                            422 if result.get("cause") == "user" else 500)
+                return self._send(code, result)
+            except subprocess.TimeoutExpired:
+                d = JobError("timeout").as_dict()
+                registry_finish(job_id, d)
+                return self._send(504, d)
             except Exception as e:
-                return self._send(500, {"error": str(e)[:200]})
+                d = error_dict(e, payload.get("password"))
+                registry_release(job_id)
+                return self._send(500, d)
             finally:
-                with _lock:
-                    _state["active"] -= 1
+                _extract_slot_release(ok)
                 if tmp:
                     try: os.unlink(tmp)
                     except OSError: pass
+
         def _remote_extract(self):
             # Raw archive body, Bearer SECRET. Returns zip of outputs.
-            # Password archives never come here (bot keeps them local).
-            import base64, subprocess, tempfile
+            # Optional headers: X-Selected (base64 JSON list),
+            # X-Archive-Password (base64), X-Limits-Exempt: 1.
+            # Same safety gate as standalone; failures structured.
+            import base64, tempfile
             if not SECRET or not hmac.compare_digest(
                     f"Bearer {SECRET}",
                     self.headers.get("Authorization", "")):
@@ -877,21 +1567,31 @@ def make_handler():
             except Exception:
                 n = 0
             if n <= 0:
-                return self._send(400, {"error": "empty archive"})
+                return self._send(400, JobError(
+                    "bad_archive", "empty archive").as_dict())
             selected = None
             sel = self.headers.get("X-Selected", "")
             if sel:
                 try:
-                    selected = json.loads(
-                        base64.b64decode(sel).decode())
+                    selected = json.loads(base64.b64decode(sel).decode())
                 except Exception:
                     selected = None
+            password = None
+            pw_hdr = self.headers.get("X-Archive-Password", "")
+            if pw_hdr:
+                try:
+                    password = base64.b64decode(pw_hdr).decode() or None
+                except Exception:
+                    password = None
+            limits_exempt = self.headers.get("X-Limits-Exempt") == "1"
             name = os.path.basename(
                 self.headers.get("X-Filename") or "archive.zip")
-            with _lock:
-                _state["active"] += 1
+            if not _extract_slot_acquire():
+                return self._send(429, JobError("server_busy").as_dict())
             tmp = tempfile.mkdtemp(dir=WORK_DIR)
+            ok = False
             try:
+                ensure_disk(n, tmp)
                 src = os.path.join(tmp, name)
                 left = n
                 with open(src, "wb") as f:
@@ -900,62 +1600,76 @@ def make_handler():
                         if not chunk:
                             break
                         f.write(chunk); left -= len(chunk)
+                if left > 0:
+                    raise JobError("bad_archive", "truncated upload")
                 dest = os.path.join(tmp, "out"); os.makedirs(dest)
                 seven = shutil.which("7z") or shutil.which("7zz")
                 if seven:
-                    cmd = [seven, "x", "-y", f"-o{dest}", "--", src]
-                    if selected:
-                        cmd += selected
-                    r = subprocess.run(cmd, capture_output=True,
-                                       timeout=3600)
-                    if r.returncode != 0:
-                        return self._send(422, {"error": "extract failed"})
+                    entries = list_archive(seven, src, password=password)
+                    info = validate_entries(entries, n, limits_exempt)
+                    if any(e.get("encrypted") for e in entries) \
+                            and not password:
+                        raise JobError("password_required")
+                    need = sum(e["size"] for e in entries
+                               if not e.get("is_dir")
+                               and (not selected
+                                    or e["name"] in selected))
+                    ensure_disk(need, tmp)
+                    outputs = extract_archive(
+                        seven, src, dest, password=password,
+                        selected=selected, limits_exempt=limits_exempt,
+                        max_extracted_bytes=need)
+                elif zipfile.is_zipfile(src):
+                    job = {"job_id": os.path.basename(tmp),
+                           "payload": {"file_path": src,
+                                       "password": password,
+                                       "selected": selected,
+                                       "limits_exempt": limits_exempt}}
+                    # handle_unzip writes under WORK_DIR/<id>-out;
+                    # point it at our tmp by a symlink-free copy path:
+                    result = handle_unzip(job)
+                    out_dir = _safe_join(WORK_DIR,
+                                         job["job_id"] + "-out")
+                    outputs = [os.path.join(out_dir, rel)
+                               for rel in result["extracted"]]
+                    dest = out_dir
                 else:
-                    with zipfile.ZipFile(src) as z:
-                        for info in z.infolist():
-                            if info.is_dir():
-                                continue
-                            if selected and info.filename not in selected:
-                                continue
-                            target = _safe_join(dest, info.filename)
-                            os.makedirs(os.path.dirname(target),
-                                        exist_ok=True)
-                            with z.open(info) as rr, open(target, "wb") as ff:
-                                shutil.copyfileobj(rr, ff, 1024 * 1024)
+                    raise JobError("bad_archive")
+                if not outputs:
+                    raise JobError("bad_archive", "nothing extracted")
                 out_zip = os.path.join(tmp, "outputs.zip")
-                count = 0
+                ensure_disk(sum(os.path.getsize(o) for o in outputs), tmp)
                 with zipfile.ZipFile(out_zip, "w",
                                      zipfile.ZIP_STORED) as z:
-                    for root, _dirs, files in os.walk(dest):
-                        for fn in files:
-                            p = os.path.join(root, fn)
-                            z.write(p, os.path.relpath(p, dest))
-                            count += 1
-                if not count:
-                    return self._send(422, {"error": "nothing extracted"})
+                    for path in outputs:
+                        z.write(path, os.path.relpath(path, dest))
                 size = os.path.getsize(out_zip)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/zip")
                 self.send_header("Content-Length", str(size))
-                self.send_header("X-Count", str(count))
+                self.send_header("X-Count", str(len(outputs)))
                 self.end_headers()
                 with open(out_zip, "rb") as f:
                     shutil.copyfileobj(f, self.wfile, 1024 * 1024)
                 with _lock:
-                    _state["done"] += 1
                     _state["egress_bytes"] += size
+                ok = True
                 return
+            except JobError as e:
+                d = e.as_dict()
+                code = {"disk_full": 507, "timeout": 504}.get(
+                    d["category"], 422 if d["cause"] == "user" else 500)
+                return self._send(code, d)
             except Exception as e:
-                with _lock:
-                    _state["failed"] += 1
-                try:
-                    return self._send(500, {"error": str(e)[:200]})
-                except Exception:
-                    return
+                return self._send(500, error_dict(e, password))
             finally:
-                with _lock:
-                    _state["active"] -= 1
+                password = None
+                _extract_slot_release(ok)
                 shutil.rmtree(tmp, ignore_errors=True)
+                # zipfile fallback outputs live beside tmp
+                shutil.rmtree(_safe_join(
+                    WORK_DIR, os.path.basename(tmp) + "-out"),
+                    ignore_errors=True)
 
     return H
 
