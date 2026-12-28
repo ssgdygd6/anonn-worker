@@ -11,7 +11,10 @@ async def main():
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     api_id = int(os.environ["TELEGRAM_API_ID"])
     api_hash = os.environ["TELEGRAM_API_HASH"]
-    client = TelegramClient(StringSession(), api_id, api_hash)
+    # Persistent session file (fresh login per job => FloodWait).
+    sess = os.environ.get("TELEGRAM_SESSION_FILE") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "bot.session")
+    client = TelegramClient(sess, api_id, api_hash)
     await client.start(bot_token=token)
     tmp = tempfile.mkdtemp(prefix="anonn-standalone-")
     sent = 0

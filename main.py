@@ -86,6 +86,19 @@ def system_metrics():
     import shutil
     u=shutil.disk_usage("/")
     m["disk_free_gb"]=round(u.free/1e9,1);m["disk_total_gb"]=round(u.total/1e9,1)
+    # Shared-host sandboxes report host RAM/disk; env caps = real quota.
+    cap_ram=_env_num("RAM_TOTAL_MB","0",int)
+    if cap_ram:
+        m["ram_total_mb"]=cap_ram
+        try:
+            for line in open("/proc/self/status"):
+                if line.startswith("VmRSS:"):
+                    m["ram_used_mb"]=int(line.split()[1])//1024
+        except Exception: m["ram_used_mb"]=None
+    cap_disk=_env_num("DISK_TOTAL_GB","0",float)
+    if cap_disk:
+        m["disk_total_gb"]=cap_disk
+        m["disk_free_gb"]=round(min(m["disk_free_gb"],cap_disk),1)
     return m
 
 def sign(secret, raw):
