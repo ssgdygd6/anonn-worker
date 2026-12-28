@@ -792,6 +792,33 @@ def make_handler():
                 return
             if self.path.split("?")[0] != "/jobs":
                 return self._send(404, {"error": "not found"})
+            try: n = min(int(self.headers.get("Content-Length") or 0), 10_000_000)
+            except Exception: n = 0
+            raw = self.rfile.read(n) if n else b""
+            if not SECRET:
+                return self._send(503, {"error": "worker not configured"})
+            if not hmac.compare_digest(
+                    sign(SECRET, raw),
+                    self.headers.get("X-Anonn-Signature", "")):
+                return self._send(401, {"error": "bad signature"})
+            try:
+                job = json.loads(raw or b"{}")
+            except ValueError:
+                return self._send(400, {"error": "bad json"})
+            if job.get("kind") in ASYNC_KINDS and MANAGER_URL:
+                def work():
+                    try:
+                        callback(job["job_id"], True, run_job(job))
+                    except Exception as e:  # noqa: BLE001
+                        callback(job["job_id"], False, {"error": str(e)})
+                threading.Thread(target=work, daemon=True).start()
+                return self._send(202, {"status": "accepted",
+                                        "job_id": job.get("job_id")})
+            try:
+                return self._send(200, run_job(job))
+            except Exception as e:  # noqa: BLE001
+                return self._send(500, {"error": str(e)})
+
         def _standalone_extract(self):
             # Worker does everything: Telegram download/extract/upload.
             import subprocess, tempfile
@@ -929,32 +956,6 @@ def make_handler():
                 with _lock:
                     _state["active"] -= 1
                 shutil.rmtree(tmp, ignore_errors=True)
-            try: n = min(int(self.headers.get("Content-Length") or 0), 10_000_000)
-            except Exception: n = 0
-            raw = self.rfile.read(n) if n else b""
-            if not SECRET:
-                return self._send(503, {"error": "worker not configured"})
-            if not hmac.compare_digest(
-                    sign(SECRET, raw),
-                    self.headers.get("X-Anonn-Signature", "")):
-                return self._send(401, {"error": "bad signature"})
-            try:
-                job = json.loads(raw or b"{}")
-            except ValueError:
-                return self._send(400, {"error": "bad json"})
-            if job.get("kind") in ASYNC_KINDS and MANAGER_URL:
-                def work():
-                    try:
-                        callback(job["job_id"], True, run_job(job))
-                    except Exception as e:  # noqa: BLE001
-                        callback(job["job_id"], False, {"error": str(e)})
-                threading.Thread(target=work, daemon=True).start()
-                return self._send(202, {"status": "accepted",
-                                        "job_id": job.get("job_id")})
-            try:
-                return self._send(200, run_job(job))
-            except Exception as e:  # noqa: BLE001
-                return self._send(500, {"error": str(e)})
 
     return H
 
