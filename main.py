@@ -66,39 +66,163 @@ _state = {"active": 0, "active_downloads": 0, "done": 0, "failed": 0,
           "egress_bytes": 0, "started": time.time(), "jobs": {}}
 
 
+_cpu_state={"t":0.0,"usage":None,"pct":None}
+
+def _read_file(path):
+    try:
+        with open(path) as fh: return fh.read().strip()
+    except Exception: return None
+
+def _cgroup_limits():
+    """Real container allocation from cgroup v2/v1, never host totals.
+    Returns {mem_limit_mb, mem_used_mb, cpu_cores, cpu_usage_s} with
+    None for unlimited/unknown. 'max' and huge sentinel values mean
+    no limit (shared host) -> None, Manager clamps to configured."""
+    out={"mem_limit_mb":None,"mem_used_mb":None,"cpu_cores":None,"cpu_usage_s":None}
+    # Candidate cgroup dirs: own path from /proc/self/cgroup, then root.
+    v2_dirs=["/sys/fs/cgroup"]; v1_mem=["/sys/fs/cgroup/memory"]
+    v1_cpu=["/sys/fs/cgroup/cpu"]; v1_acct=["/sys/fs/cgroup/cpuacct"]
+    try:
+        for line in open("/proc/self/cgroup"):
+            parts=line.strip().split(":",2)
+            if len(parts)!=3 or parts[2] in ("","/"): continue
+            if parts[1]=="":
+                v2_dirs.insert(0,"/sys/fs/cgroup"+parts[2])
+            elif "memory" in parts[1].split(","):
+                v1_mem.insert(0,"/sys/fs/cgroup/memory"+parts[2])
+            elif "cpuacct" in parts[1].split(","):
+                v1_acct.insert(0,"/sys/fs/cgroup/cpuacct"+parts[2])
+                v1_cpu.insert(0,"/sys/fs/cgroup/cpu"+parts[2])
+            elif "cpu" in parts[1].split(","):
+                v1_cpu.insert(0,"/sys/fs/cgroup/cpu"+parts[2])
+    except Exception: pass
+    for d in v2_dirs:
+        raw=_read_file(d+"/memory.max")
+        if raw and raw!="max":
+            try:
+                limit=int(raw)
+                if 0<limit<2**62: out["mem_limit_mb"]=limit//(1024*1024)
+            except Exception: pass
+        if out["mem_limit_mb"]:
+            cur=_read_file(d+"/memory.current")
+            try: out["mem_used_mb"]=int(cur)//(1024*1024)
+            except Exception: pass
+        raw=_read_file(d+"/cpu.max")
+        if raw:
+            bits=raw.split()
+            try:
+                if bits[0]!="max" and len(bits)>1 and int(bits[1])>0:
+                    out["cpu_cores"]=round(int(bits[0])/int(bits[1]),3)
+            except Exception: pass
+        stat=_read_file(d+"/cpu.stat")
+        if stat:
+            for line in stat.splitlines():
+                if line.startswith("usage_usec "):
+                    try: out["cpu_usage_s"]=int(line.split()[1])/1e6
+                    except Exception: pass
+        if out["mem_limit_mb"] or out["cpu_cores"] or out["cpu_usage_s"] is not None:
+            break
+    if out["mem_limit_mb"] is None:
+        for d in v1_mem:
+            raw=_read_file(d+"/memory.limit_in_bytes")
+            try:
+                limit=int(raw)
+                if 0<limit<2**62: out["mem_limit_mb"]=limit//(1024*1024)
+            except Exception: pass
+            if out["mem_limit_mb"]:
+                cur=_read_file(d+"/memory.usage_in_bytes")
+                try: out["mem_used_mb"]=int(cur)//(1024*1024)
+                except Exception: pass
+                break
+    if out["cpu_cores"] is None:
+        for d in v1_cpu:
+            try:
+                quota=int(_read_file(d+"/cpu.cfs_quota_us"))
+                period=int(_read_file(d+"/cpu.cfs_period_us") or 100000)
+                if quota>0 and period>0:
+                    out["cpu_cores"]=round(quota/period,3); break
+            except Exception: pass
+    if out["cpu_usage_s"] is None:
+        for d in v1_acct:
+            raw=_read_file(d+"/cpuacct.usage")
+            try: out["cpu_usage_s"]=int(raw)/1e9; break
+            except Exception: pass
+    return out
+
+def _rss_mb():
+    try:
+        for line in open("/proc/self/status"):
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])//1024
+    except Exception: pass
+    return None
+
 def system_metrics():
-    """Cheap live CPU/RAM/GPU for the owner Servers view.
-    CPU = 1-min loadavg / cores; RAM from /proc/meminfo; GPU only
-    if nvidia-smi exists (free hosts usually: none -> None)."""
-    m={"cpu_pct":None,"ram_used_mb":None,"ram_total_mb":None,"gpu_pct":None,"disk_free_gb":None,"disk_total_gb":None}
-    try: m["cpu_pct"]=round(min(100,os.getloadavg()[0]/max(1,os.cpu_count() or 1)*100),1)
-    except Exception: pass
-    try:
-        d={}
-        for line in open("/proc/meminfo"):
-            k,v=line.split(":",1); d[k]=int(v.split()[0])//1024
-        m["ram_total_mb"]=d.get("MemTotal"); m["ram_used_mb"]=d["MemTotal"]-d.get("MemAvailable",0)
-    except Exception: pass
-    try:
-        out=subprocess.run(["nvidia-smi","--query-gpu=utilization.gpu","--format=csv,noheader,nounits"],capture_output=True,text=True,timeout=2)
-        if out.returncode==0 and out.stdout.strip(): m["gpu_pct"]=float(out.stdout.splitlines()[0])
-    except Exception: pass
-    import shutil
-    u=shutil.disk_usage("/")
-    m["disk_free_gb"]=round(u.free/1e9,1);m["disk_total_gb"]=round(u.total/1e9,1)
-    # Shared-host sandboxes report host RAM/disk; env caps = real quota.
+    """Live CPU/RAM/disk for the owner Servers view — REAL allocation
+    only, never shared-host totals. Priority: env caps > cgroup
+    limits > /proc (only when plausibly this machine, <=32GB RAM).
+    CPU% = cgroup/process CPU-time delta over our allocated cores,
+    not host loadavg. Unknown totals stay None; Manager fills the
+    configured allocation instead of inventing host numbers."""
+    m={"cpu_pct":None,"cpu_cores":None,"ram_used_mb":None,"ram_total_mb":None,"gpu_pct":None,"disk_free_gb":None,"disk_total_gb":None}
+    cg=_cgroup_limits()
+    # --- RAM ---
     cap_ram=_env_num("RAM_TOTAL_MB","0",int)
     if cap_ram:
         m["ram_total_mb"]=cap_ram
+        m["ram_used_mb"]=cg["mem_used_mb"] if cg["mem_limit_mb"] else _rss_mb()
+    elif cg["mem_limit_mb"]:
+        m["ram_total_mb"]=cg["mem_limit_mb"]
+        m["ram_used_mb"]=cg["mem_used_mb"] if cg["mem_used_mb"] is not None else _rss_mb()
+    else:
         try:
-            for line in open("/proc/self/status"):
-                if line.startswith("VmRSS:"):
-                    m["ram_used_mb"]=int(line.split()[1])//1024
-        except Exception: m["ram_used_mb"]=None
+            d={}
+            for line in open("/proc/meminfo"):
+                k,v=line.split(":",1); d[k]=int(v.split()[0])//1024
+            if d.get("MemTotal") and d["MemTotal"]<=32768:
+                m["ram_total_mb"]=d["MemTotal"]
+                m["ram_used_mb"]=d["MemTotal"]-d.get("MemAvailable",0)
+            else:  # host-wide meminfo on a shared box: not ours
+                m["ram_used_mb"]=_rss_mb()
+        except Exception:
+            m["ram_used_mb"]=_rss_mb()
+    # --- CPU cores + % ---
+    cap_cpu=_env_num("CPU_CORES","0",float)
+    cores=cap_cpu or cg["cpu_cores"]
+    if not cores:
+        try: cores=float(len(os.sched_getaffinity(0)))
+        except Exception: cores=float(os.cpu_count() or 1)
+        if cores>32: cores=None  # host core count, not our allocation
+    m["cpu_cores"]=round(cores,3) if cores else None
+    usage=cg["cpu_usage_s"]
+    if usage is None:
+        try:
+            t=os.times(); usage=t.elapsed and (t[0]+t[1]+t[2]+t[3])
+        except Exception: usage=None
+    now=time.time()
+    if usage is not None and cores:
+        prev_t,prev_u=_cpu_state["t"],_cpu_state["usage"]
+        if prev_u is not None and now-prev_t>=1 and usage>=prev_u:
+            _cpu_state["pct"]=round(min(100.0,(usage-prev_u)/(now-prev_t)/cores*100),1)
+        if prev_u is None or now-prev_t>=1:
+            _cpu_state["t"],_cpu_state["usage"]=now,usage
+        m["cpu_pct"]=_cpu_state["pct"]
+    # --- GPU (only if present) ---
+    if shutil.which("nvidia-smi"):
+        try:
+            out=subprocess.run(["nvidia-smi","--query-gpu=utilization.gpu","--format=csv,noheader,nounits"],capture_output=True,text=True,timeout=2)
+            if out.returncode==0 and out.stdout.strip(): m["gpu_pct"]=float(out.stdout.splitlines()[0])
+        except Exception: pass
+    # --- Disk ---
+    try:
+        u=shutil.disk_usage("/")
+        m["disk_free_gb"]=round(u.free/1e9,1);m["disk_total_gb"]=round(u.total/1e9,1)
+    except Exception: pass
     cap_disk=_env_num("DISK_TOTAL_GB","0",float)
     if cap_disk:
         m["disk_total_gb"]=cap_disk
-        m["disk_free_gb"]=round(min(m["disk_free_gb"],cap_disk),1)
+        if m["disk_free_gb"] is not None:
+            m["disk_free_gb"]=round(min(m["disk_free_gb"],cap_disk),1)
     return m
 
 def sign(secret, raw):
