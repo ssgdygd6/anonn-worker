@@ -38,6 +38,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -82,7 +83,10 @@ def system_metrics():
         out=subprocess.run(["nvidia-smi","--query-gpu=utilization.gpu","--format=csv,noheader,nounits"],capture_output=True,text=True,timeout=2)
         if out.returncode==0 and out.stdout.strip(): m["gpu_pct"]=float(out.stdout.splitlines()[0])
     except Exception: pass
-    import shutil; u=shutil.disk_usage("/"); m["disk_free_gb"]=round(u.free/1e9,1); m["disk_total_gb"]=round(u.total/1e9,1); return m
+    import shutil
+    u=shutil.disk_usage("/")
+    m["disk_free_gb"]=round(u.free/1e9,1);m["disk_total_gb"]=round(u.total/1e9,1)
+    return m
 
 def sign(secret, raw):
     return hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
@@ -110,6 +114,63 @@ def _safe_join(base, name):
 
 
 # ---------- job handlers: add real bot work here ----------
+
+def _tg_range_chunks(meta, start, length):
+    """Yield file bytes [start, start+length) from Telegram using
+    FILE_LINK_BOT_TOKEN (falls back to TELEGRAM_BOT_TOKEN) and a
+    persistent session file when present. Sync generator over an
+    asyncio loop in this thread; raises before first yield on any
+    setup failure so the handler can fall back to Oracle."""
+    import asyncio, queue as _q
+    token = (os.environ.get("FILE_LINK_BOT_TOKEN")
+             or os.environ.get("TELEGRAM_BOT_TOKEN") or "")
+    api_id = int(os.environ.get("TELEGRAM_API_ID") or 0)
+    api_hash = os.environ.get("TELEGRAM_API_HASH") or ""
+    if not (token and api_id and api_hash):
+        raise RuntimeError("telegram env missing")
+    q = _q.Queue(maxsize=16)
+    def run():
+        async def go():
+            from telethon import TelegramClient
+            from telethon.sessions import StringSession
+            sess = os.environ.get("TELEGRAM_SESSION_FILE") or (
+                "bot.session" if os.path.exists("bot.session") else None)
+            client = TelegramClient(sess or StringSession(),
+                                    api_id, api_hash)
+            await client.start(bot_token=token)
+            try:
+                msg = await client.get_messages(
+                    meta["chat_id"], ids=meta["message_id"])
+                if not msg or not msg.media:
+                    raise RuntimeError("message not found")
+                left = length
+                async for chunk in client.iter_download(
+                        msg.media, offset=start,
+                        limit=length if length else None,
+                        chunk_size=512 * 1024):
+                    if left and len(chunk) > left:
+                        chunk = chunk[:left]
+                    q.put(chunk)
+                    if left:
+                        left -= len(chunk)
+                        if left <= 0:
+                            break
+            finally:
+                await client.disconnect()
+        try:
+            asyncio.run(go())
+            q.put(None)
+        except Exception as e:
+            q.put(e)
+    threading.Thread(target=run, daemon=True).start()
+    while True:
+        item = q.get()
+        if item is None:
+            return
+        if isinstance(item, Exception):
+            raise item
+        yield item
+
 def handle_echo(job):
     return {"echo": job.get("payload", {})}
 
@@ -260,9 +321,218 @@ def make_handler():
                     "egress_used_gb": s["egress_bytes"] / 1e9,
                     "egress_gb_month": EGRESS_GB_MONTH,
                     "uptime_s": int(time.time() - s["started"]), **system_metrics()})
+            if path.startswith("/fl/"):
+                return self._file_link_download(path[4:])
+            if path.startswith("/d/") and "/" in path[3:]:
+                return self._proxy_download(path)
             if path.startswith("/d/"):
                 return self._download(path[3:])
             return self._send(404, {"error": "not found"})
+
+
+        def _file_link_download(self, token):
+            """Serve a File Link file range directly from Telegram via
+            this worker's own session. Token HMAC'd by Oracle with
+            ORCHESTRATOR_SECRET. Any pre-header failure 302s back to
+            Oracle (?origin=1) so downloads never die here."""
+            import base64 as _b64
+            fallback = None
+            try:
+                raw, sig = token.rsplit(".", 1)
+                want = hmac.new((SECRET or "").encode(),
+                                ("fl:" + raw).encode(),
+                                hashlib.sha256).hexdigest()[:32]
+                if not SECRET or not hmac.compare_digest(want, sig):
+                    return self._send(403, {"error": "bad link"})
+                meta = json.loads(_b64.urlsafe_b64decode(
+                    raw + "=" * (-len(raw) % 4)))
+                if time.time() > int(meta.get("exp") or 0):
+                    return self._send(410, {"error": "link expired"})
+                origin = os.environ.get(
+                    "FILE_LINK_ORIGIN_URL",
+                    "http://161.33.129.16:8081").rstrip("/")
+                if meta.get("fallback"):
+                    fallback = origin + meta["fallback"]
+                size = int(meta.get("size") or 0)
+                start, end = 0, size - 1
+                rng = self.headers.get("Range", "")
+                if rng.startswith("bytes=") and size:
+                    lo, _, hi = rng[6:].partition("-")
+                    try:
+                        if lo: start = int(lo)
+                        if hi: end = min(int(hi), size - 1)
+                        if not lo and hi:
+                            start = max(0, size - int(hi)); end = size - 1
+                    except ValueError:
+                        start, end = 0, size - 1
+                    if start > end or start >= size:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers(); return
+                length = end - start + 1 if size else 0
+                # Fetch first chunk BEFORE headers: failure = fallback.
+                chunks = _tg_range_chunks(meta, start, length)
+                first = next(chunks, b"")
+                if not first and length:
+                    raise RuntimeError("empty telegram read")
+                self.send_response(206 if rng else 200)
+                self.send_header("Content-Type", meta.get("mime")
+                                 or "application/octet-stream")
+                self.send_header("Accept-Ranges", "bytes")
+                if length:
+                    self.send_header("Content-Length", str(length))
+                name = os.path.basename(str(meta.get("name") or "file"))
+                self.send_header("Content-Disposition",
+                                 f'attachment; filename="{name}"')
+                if rng and size:
+                    self.send_header("Content-Range",
+                                     f"bytes {start}-{end}/{size}")
+                self.end_headers(); self._fl_headers = True
+                if getattr(self, "command", "") == "HEAD":
+                    return
+                with _lock: _state["active_downloads"] += 1
+                try:
+                    sent = 0
+                    for chunk in [first] if first else []:
+                        self.wfile.write(chunk); sent += len(chunk)
+                    for chunk in chunks:
+                        self.wfile.write(chunk); sent += len(chunk)
+                    with _lock: _state["egress_bytes"] += sent
+                finally:
+                    with _lock: _state["active_downloads"] -= 1
+            except Exception:
+                if fallback and not getattr(self, "_fl_headers", False):
+                    try:
+                        self.send_response(302)
+                        self.send_header("Location", fallback)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers(); return
+                    except Exception:
+                        pass
+                return self._send(502, {"error": "worker download failed"})
+
+        def _proxy_download(self, path):
+            """File Link accelerator: parallel Range-fetch the signed
+            /d/ link from the origin bot (Render) in 2 MiB segments,
+            stream in-order direct worker->user. Origin validates
+            the signature; worker never sees bot secrets. Honors
+            user Range; HEAD probes origin only."""
+            origin = os.environ.get(
+                "ORIGIN_URL", "https://anonn-g7sh.onrender.com").rstrip("/")
+            url = origin + path
+            rng = self.headers.get("Range", "")
+            # Probe size/headers via origin HEAD (Range ignored there
+            # is fine: Content-Length = full size).
+            try:
+                req = urllib.request.Request(url, method="HEAD")
+                req.add_header("User-Agent", "AnonnWorker/1.0")
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    size = int(r.headers.get("Content-Length") or 0)
+                    ctype = r.headers.get("Content-Type",
+                                          "application/octet-stream")
+                    disp = r.headers.get("Content-Disposition", "")
+            except Exception as e:
+                code = getattr(e, "code", 502)
+                return self._send(code if code in (403, 404, 410)
+                                  else 502, {"error": "origin error"})
+            if not size:
+                return self._send(502, {"error": "origin no size"})
+            start, end = 0, size - 1
+            if rng.startswith("bytes="):
+                lo, _, hi = rng[6:].partition("-")
+                try:
+                    if lo: start = int(lo)
+                    if hi: end = min(int(hi), size - 1)
+                    if not lo and hi:  # suffix range
+                        start = max(0, size - int(hi)); end = size - 1
+                except ValueError:
+                    start, end = 0, size - 1
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers(); return
+            length = end - start + 1
+            self.send_response(206 if rng else 200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if disp: self.send_header("Content-Disposition", disp)
+            if rng:
+                self.send_header("Content-Range",
+                                 f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            if getattr(self, "command", "") == "HEAD":
+                return
+            # Stream chunks in-order AS THEY ARRIVE. Never buffer a
+            # whole segment first: origin aggregate is ~0.3MB/s, so
+            # buffering 2MiB x6 meant ~40s of zero progress and
+            # phones killed the download as "not working".
+            import queue as _queue
+            seg = 512 * 1024
+            width = 3
+            offsets = list(range(start, end + 1, seg))
+            stop = threading.Event()
+            def fetch(off, ln, q):
+                sent = 0
+                for attempt in range(4):
+                    if sent >= ln or stop.is_set():
+                        break
+                    try:
+                        rq = urllib.request.Request(url)
+                        rq.add_header("User-Agent", "AnonnWorker/1.0")
+                        rq.add_header("Range",
+                                      f"bytes={off+sent}-{off+ln-1}")
+                        with urllib.request.urlopen(rq, timeout=60) as r:
+                            while sent < ln and not stop.is_set():
+                                chunk = r.read1(65536)
+                                if not chunk:
+                                    break
+                                chunk = chunk[:ln - sent]
+                                sent += len(chunk)
+                                while not stop.is_set():
+                                    try:
+                                        q.put(chunk, timeout=5); break
+                                    except _queue.Full:
+                                        continue
+                    except Exception:
+                        time.sleep(1 + attempt)
+                q.put(None if sent >= ln else False)
+            with _lock: _state["active_downloads"] += 1
+            try:
+                queues = {}
+                def launch(j):
+                    q = _queue.Queue(maxsize=16)
+                    queues[j] = q
+                    threading.Thread(
+                        target=fetch,
+                        args=(offsets[j],
+                              min(seg, end + 1 - offsets[j]), q),
+                        daemon=True).start()
+                for j in range(min(width, len(offsets))):
+                    launch(j)
+                for idx in range(len(offsets)):
+                    q = queues.pop(idx)
+                    ok = False
+                    while True:
+                        item = q.get()
+                        if item is None:
+                            ok = True; break
+                        if item is False:
+                            break
+                        self.wfile.write(item)
+                        with _lock:
+                            _state["egress_bytes"] += len(item)
+                    self.wfile.flush()
+                    if not ok:
+                        break  # truncated: close, client can resume
+                    if idx + width < len(offsets):
+                        launch(idx + width)
+            except Exception:
+                pass
+            finally:
+                stop.set()
+                with _lock: _state["active_downloads"] -= 1
 
         def _download(self, token):
             job_id, state = check_link_token(token)
@@ -335,43 +605,164 @@ def make_handler():
             try: return self._post()
             except Exception: return self._send(500,{"error":"internal"})
         def _post(self):
-            path = self.path.split("?")[0]
-            if path in ("/admin/clean", "/admin/restart"):
-                if not SECRET:
-                    return self._send(503, {"error": "worker not configured"})
-                if not hmac.compare_digest(self.headers.get("Authorization", ""), f"Bearer {SECRET}"):
-                    return self._send(401, {"error": "unauthorized"})
-                freed = deleted = 0
-                targets = []
-                for base, prefix in (("/tmp", "anonn-"), ("/tmp/work", "")):
-                    try:
-                        targets += [os.path.join(base, n) for n in os.listdir(base) if n.startswith(prefix)]
-                    except OSError:
-                        pass
-                for target in targets:
-                    size = 0
-                    try:
-                        if os.path.isdir(target) and not os.path.islink(target):
-                            for root, _dirs, files in os.walk(target):
-                                for name in files:
-                                    try:
-                                        size += os.path.getsize(os.path.join(root, name))
-                                    except OSError:
-                                        pass
-                            shutil.rmtree(target, ignore_errors=True)
-                        else:
-                            size = os.path.getsize(target)
-                            os.remove(target)
-                    except OSError:
-                        continue
-                    if not os.path.lexists(target):
-                        freed += size
-                        deleted += 1
-                if path == "/admin/restart":
-                    threading.Timer(1.0, lambda: os._exit(0)).start()
-                return self._send(200, {"ok": True, "freed_mb": round(freed / 1048576, 2), "deleted": deleted})
-            if path != "/jobs":
+            if self.path.split("?")[0] == "/remote-extract":
+                return self._remote_extract()
+            if self.path.split("?")[0] == "/standalone-extract":
+                return self._standalone_extract()
+            if self.path.split("?")[0] in ("/admin/clean","/admin/restart"):
+                if not SECRET or not hmac.compare_digest(f"Bearer {SECRET}",self.headers.get("Authorization","")):
+                    return self._send(401,{"error":"unauthorized"})
+                import glob,shutil
+                freed=0
+                for pat in ("/tmp/anonn-*","/tmp/work/*"):
+                    for x in glob.glob(pat):
+                        try:
+                            freed+=os.path.getsize(x) if os.path.isfile(x) else sum(os.path.getsize(os.path.join(r,f)) for r,_,fs in os.walk(x) for f in fs)
+                            shutil.rmtree(x,ignore_errors=True) if os.path.isdir(x) else os.remove(x)
+                        except Exception: pass
+                self._send(200,{"ok":True,"freed_mb":round(freed/1e6,1)})
+                if self.path.split("?")[0]=="/admin/restart":
+                    import threading; threading.Timer(1,lambda:os._exit(0)).start()
+                return
+            if self.path.split("?")[0] != "/jobs":
                 return self._send(404, {"error": "not found"})
+        def _standalone_extract(self):
+            # Worker does everything: Telegram download/extract/upload.
+            import subprocess, tempfile
+            if not SECRET or not hmac.compare_digest(
+                    f"Bearer {SECRET}",
+                    self.headers.get("Authorization", "")):
+                return self._send(401, {"error": "unauthorized"})
+            try:
+                n = min(int(self.headers.get("Content-Length") or 0),
+                        1_000_000)
+            except Exception:
+                n = 0
+            raw = self.rfile.read(n) if n else b"{}"
+            script = os.path.join(os.path.dirname(
+                os.path.abspath(__file__)), "standalone.py")
+            if not os.path.isfile(script):
+                return self._send(501, {"error": "standalone not installed"})
+            with _lock:
+                _state["active"] += 1
+            tmp = None
+            try:
+                fd, tmp = tempfile.mkstemp(dir=WORK_DIR, suffix=".json")
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                r = subprocess.run([sys.executable, script, tmp],
+                                   capture_output=True, text=True,
+                                   timeout=7200)
+                lines = [l for l in r.stdout.strip().splitlines() if l]
+                result = json.loads(lines[-1]) if lines else {}
+                if r.returncode == 0 and result.get("ok"):
+                    with _lock:
+                        _state["done"] += 1
+                    return self._send(200, result)
+                with _lock:
+                    _state["failed"] += 1
+                return self._send(422, result or
+                                  {"error": r.stderr[-300:]})
+            except Exception as e:
+                return self._send(500, {"error": str(e)[:200]})
+            finally:
+                with _lock:
+                    _state["active"] -= 1
+                if tmp:
+                    try: os.unlink(tmp)
+                    except OSError: pass
+        def _remote_extract(self):
+            # Raw archive body, Bearer SECRET. Returns zip of outputs.
+            # Password archives never come here (bot keeps them local).
+            import base64, subprocess, tempfile
+            if not SECRET or not hmac.compare_digest(
+                    f"Bearer {SECRET}",
+                    self.headers.get("Authorization", "")):
+                return self._send(401, {"error": "unauthorized"})
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except Exception:
+                n = 0
+            if n <= 0:
+                return self._send(400, {"error": "empty archive"})
+            selected = None
+            sel = self.headers.get("X-Selected", "")
+            if sel:
+                try:
+                    selected = json.loads(
+                        base64.b64decode(sel).decode())
+                except Exception:
+                    selected = None
+            name = os.path.basename(
+                self.headers.get("X-Filename") or "archive.zip")
+            with _lock:
+                _state["active"] += 1
+            tmp = tempfile.mkdtemp(dir=WORK_DIR)
+            try:
+                src = os.path.join(tmp, name)
+                left = n
+                with open(src, "wb") as f:
+                    while left > 0:
+                        chunk = self.rfile.read(min(1024 * 1024, left))
+                        if not chunk:
+                            break
+                        f.write(chunk); left -= len(chunk)
+                dest = os.path.join(tmp, "out"); os.makedirs(dest)
+                seven = shutil.which("7z") or shutil.which("7zz")
+                if seven:
+                    cmd = [seven, "x", "-y", f"-o{dest}", "--", src]
+                    if selected:
+                        cmd += selected
+                    r = subprocess.run(cmd, capture_output=True,
+                                       timeout=3600)
+                    if r.returncode != 0:
+                        return self._send(422, {"error": "extract failed"})
+                else:
+                    with zipfile.ZipFile(src) as z:
+                        for info in z.infolist():
+                            if info.is_dir():
+                                continue
+                            if selected and info.filename not in selected:
+                                continue
+                            target = _safe_join(dest, info.filename)
+                            os.makedirs(os.path.dirname(target),
+                                        exist_ok=True)
+                            with z.open(info) as rr, open(target, "wb") as ff:
+                                shutil.copyfileobj(rr, ff, 1024 * 1024)
+                out_zip = os.path.join(tmp, "outputs.zip")
+                count = 0
+                with zipfile.ZipFile(out_zip, "w",
+                                     zipfile.ZIP_STORED) as z:
+                    for root, _dirs, files in os.walk(dest):
+                        for fn in files:
+                            p = os.path.join(root, fn)
+                            z.write(p, os.path.relpath(p, dest))
+                            count += 1
+                if not count:
+                    return self._send(422, {"error": "nothing extracted"})
+                size = os.path.getsize(out_zip)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(size))
+                self.send_header("X-Count", str(count))
+                self.end_headers()
+                with open(out_zip, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile, 1024 * 1024)
+                with _lock:
+                    _state["done"] += 1
+                    _state["egress_bytes"] += size
+                return
+            except Exception as e:
+                with _lock:
+                    _state["failed"] += 1
+                try:
+                    return self._send(500, {"error": str(e)[:200]})
+                except Exception:
+                    return
+            finally:
+                with _lock:
+                    _state["active"] -= 1
+                shutil.rmtree(tmp, ignore_errors=True)
             try: n = min(int(self.headers.get("Content-Length") or 0), 10_000_000)
             except Exception: n = 0
             raw = self.rfile.read(n) if n else b""
