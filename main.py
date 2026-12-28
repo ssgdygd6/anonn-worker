@@ -335,7 +335,42 @@ def make_handler():
             try: return self._post()
             except Exception: return self._send(500,{"error":"internal"})
         def _post(self):
-            if self.path.split("?")[0] != "/jobs":
+            path = self.path.split("?")[0]
+            if path in ("/admin/clean", "/admin/restart"):
+                if not SECRET:
+                    return self._send(503, {"error": "worker not configured"})
+                if not hmac.compare_digest(self.headers.get("Authorization", ""), f"Bearer {SECRET}"):
+                    return self._send(401, {"error": "unauthorized"})
+                freed = deleted = 0
+                targets = []
+                for base, prefix in (("/tmp", "anonn-"), ("/tmp/work", "")):
+                    try:
+                        targets += [os.path.join(base, n) for n in os.listdir(base) if n.startswith(prefix)]
+                    except OSError:
+                        pass
+                for target in targets:
+                    size = 0
+                    try:
+                        if os.path.isdir(target) and not os.path.islink(target):
+                            for root, _dirs, files in os.walk(target):
+                                for name in files:
+                                    try:
+                                        size += os.path.getsize(os.path.join(root, name))
+                                    except OSError:
+                                        pass
+                            shutil.rmtree(target, ignore_errors=True)
+                        else:
+                            size = os.path.getsize(target)
+                            os.remove(target)
+                    except OSError:
+                        continue
+                    if not os.path.lexists(target):
+                        freed += size
+                        deleted += 1
+                if path == "/admin/restart":
+                    threading.Timer(1.0, lambda: os._exit(0)).start()
+                return self._send(200, {"ok": True, "freed_mb": round(freed / 1048576, 2), "deleted": deleted})
+            if path != "/jobs":
                 return self._send(404, {"error": "not found"})
             try: n = min(int(self.headers.get("Content-Length") or 0), 10_000_000)
             except Exception: n = 0
