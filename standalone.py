@@ -687,6 +687,158 @@ def extract_archive(seven, src, dest, password=None, selected=None,
     if cancel_check is not None and cancel_check():
         raise JobError("cancelled")
     return scan_extracted(dest, limits_exempt, max_extracted_bytes)
+
+
+# ---- Pure-Python extractor fallback (no 7z binary on host) --------
+# Non-Docker hosts (bot-hosting) have no p7zip and no apt. zip/tar
+# via stdlib, .7z via py7zr when installed; rar/split still need
+# real 7z and fail server_failure so routing falls back honestly.
+# Same gates as the 7z path: validate_entries before, caps while
+# writing, scan_extracted after. Password never in argv/logs.
+
+def _py_archive_kind(src):
+    import tarfile as _tar, zipfile as _zip
+    if _zip.is_zipfile(src):
+        return "zip"
+    if _tar.is_tarfile(src):
+        return "tar"
+    try:
+        import py7zr  # noqa: F401
+        with open(src, "rb") as f:
+            if f.read(6) == b"7z\xbc\xaf\x27\x1c":
+                return "7z"
+    except Exception:
+        pass
+    return None
+
+
+def list_archive_py(src, password=None, cancel_check=None):
+    if cancel_check is not None and cancel_check():
+        raise JobError("cancelled")
+    kind = _py_archive_kind(src)
+    entries = []
+    try:
+        if kind == "zip":
+            import zipfile as _zip
+            with _zip.ZipFile(src) as z:
+                for i in z.infolist():
+                    mode = (i.external_attr >> 16) & 0xFFFF
+                    entries.append({
+                        "name": i.filename, "size": i.file_size,
+                        "encrypted": bool(i.flag_bits & 0x1),
+                        "is_dir": i.is_dir(),
+                        "symlink": (mode & 0o170000) == 0o120000,
+                        "hardlink": None})
+        elif kind == "tar":
+            import tarfile as _tar
+            with _tar.open(src) as t:
+                for m in t.getmembers():
+                    entries.append({
+                        "name": m.name, "size": m.size,
+                        "encrypted": False, "is_dir": m.isdir(),
+                        "symlink": m.issym(),
+                        "hardlink": m.linkname if m.islnk()
+                        else None})
+        elif kind == "7z":
+            import py7zr
+            with py7zr.SevenZipFile(
+                    src, "r", password=password or None) as z:
+                for i in z.list():
+                    entries.append({
+                        "name": i.filename,
+                        "size": int(i.uncompressed or 0),
+                        "encrypted": bool(getattr(
+                            i, "encrypted", False)),
+                        "is_dir": bool(i.is_directory),
+                        "symlink": bool(getattr(
+                            i, "is_symlink", False)),
+                        "hardlink": None})
+        else:
+            raise JobError("server_failure", "Extractor missing.")
+    except JobError:
+        raise
+    except Exception:
+        if password:
+            raise JobError("password_wrong")
+        raise JobError("bad_archive")
+    return entries
+
+
+def extract_archive_py(src, dest, password=None, selected=None,
+                       limits_exempt=False, max_extracted_bytes=0,
+                       cancel_check=None):
+    if cancel_check is not None and cancel_check():
+        raise JobError("cancelled")
+    os.makedirs(dest, exist_ok=True)
+    kind = _py_archive_kind(src)
+    wanted = set(selected) if selected else None
+    cap = int(max_extracted_bytes or 0) or EXTRACT_MAX_BYTES
+    written = [0]
+
+    def emit(name, reader):
+        rel = check_entry_name(name, limits_exempt)
+        target = os.path.normpath(os.path.join(dest, rel))
+        if not target.startswith(os.path.abspath(dest) + os.sep):
+            raise JobError("unsafe_path")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as out:
+            while True:
+                if cancel_check is not None and cancel_check():
+                    raise JobError("cancelled")
+                chunk = reader.read(1024 * 1024)
+                if not chunk:
+                    break
+                written[0] += len(chunk)
+                if cap and written[0] > cap:
+                    raise JobError("zip_bomb")
+                out.write(chunk)
+
+    try:
+        if kind == "zip":
+            import zipfile as _zip
+            pwd = password.encode() if password else None
+            with _zip.ZipFile(src) as z:
+                for i in z.infolist():
+                    if i.is_dir() or (wanted is not None
+                                      and i.filename not in wanted):
+                        continue
+                    with z.open(i, pwd=pwd) as r:
+                        emit(i.filename, r)
+        elif kind == "tar":
+            import tarfile as _tar
+            with _tar.open(src) as t:
+                for m in t.getmembers():
+                    if not m.isfile() or (wanted is not None
+                                          and m.name not in wanted):
+                        continue
+                    r = t.extractfile(m)
+                    if r is None:
+                        continue
+                    with r:
+                        emit(m.name, r)
+        elif kind == "7z":
+            import py7zr
+            with py7zr.SevenZipFile(
+                    src, "r", password=password or None) as z:
+                if wanted is not None:
+                    z.extract(path=dest, targets=list(wanted))
+                else:
+                    z.extractall(path=dest)
+        else:
+            raise JobError("server_failure", "Extractor missing.")
+    except JobError:
+        raise
+    except RuntimeError:
+        # zipfile: bad password / unsupported (AES) encryption.
+        raise JobError("password_wrong" if password
+                       else "password_required")
+    except Exception:
+        if password:
+            raise JobError("password_wrong")
+        raise JobError("bad_archive")
+    if cancel_check is not None and cancel_check():
+        raise JobError("cancelled")
+    return scan_extracted(dest, limits_exempt, max_extracted_bytes)
 # ==== end safety core ==============================================
 
 
@@ -1291,14 +1443,20 @@ async def main():
         archive_bytes = sum(os.path.getsize(p) for p in parts)
         src = sorted(parts)[0] if len(parts) > 1 else parts[0]
         seven = shutil.which("7z") or shutil.which("7zz")
-        if not seven:
+        if not seven and len(parts) > 1:
+            # Split sets need real 7z; single zip/tar/7z use the
+            # pure-Python fallback below (bot-hosting has no 7z).
             raise JobError("server_failure", "Extractor missing.")
         # Preview gate runs for BOTH modes: traversal/symlink/count/
         # depth/ratio/size caps and password check happen before a
         # single byte is extracted.
         report("reading")
-        entries = list_archive(seven, src, password=password,
-                               cancel_check=report.cancelled)
+        if seven:
+            entries = list_archive(seven, src, password=password,
+                                   cancel_check=report.cancelled)
+        else:
+            entries = list_archive_py(src, password=password,
+                                      cancel_check=report.cancelled)
         report.check()  # cancel that landed as listing finished
         info = validate_entries(entries, archive_bytes, limits_exempt,
                                 max_extracted)
@@ -1346,11 +1504,19 @@ async def main():
         sampler = threading.Thread(target=sample, daemon=True)
         sampler.start()
         try:
-            outputs = extract_archive(
-                seven, src, dest, password=password, selected=selected,
-                limits_exempt=limits_exempt,
-                max_extracted_bytes=max_extracted or need or 0,
-                cancel_check=report.cancelled)
+            if seven:
+                outputs = extract_archive(
+                    seven, src, dest, password=password,
+                    selected=selected,
+                    limits_exempt=limits_exempt,
+                    max_extracted_bytes=max_extracted or need or 0,
+                    cancel_check=report.cancelled)
+            else:
+                outputs = extract_archive_py(
+                    src, dest, password=password, selected=selected,
+                    limits_exempt=limits_exempt,
+                    max_extracted_bytes=max_extracted or need or 0,
+                    cancel_check=report.cancelled)
         finally:
             stop_sampler.set()
             sampler.join()

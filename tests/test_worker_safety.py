@@ -908,6 +908,30 @@ def test_archive_cache_main_preview_extract_no_second_download():
                 os.environ[k] = v
 
 
+def test_py_extractor_fallback_no_7z():
+    # bot-hosting has no 7z binary: zip/tar list+extract pure
+    # Python, traversal still blocked, selected honoured.
+    d = tempfile.mkdtemp(dir=_TMP)
+    zp = os.path.join(d, "t.zip")
+    with zipfile.ZipFile(zp, "w") as z:
+        z.writestr("hello.txt", "hi\n")
+        z.writestr("sub/notes.txt", "n\n")
+    entries = S.list_archive_py(zp)
+    assert [e["name"] for e in entries] == [
+        "hello.txt", "sub/notes.txt"], entries
+    outs = S.extract_archive_py(zp, os.path.join(d, "o1"),
+                                selected=["hello.txt"])
+    assert [os.path.basename(p) for p in outs] == ["hello.txt"]
+    bp = os.path.join(d, "bad.zip")
+    with zipfile.ZipFile(bp, "w") as z:
+        z.writestr("../evil.txt", "x")
+    try:
+        S.validate_entries(S.list_archive_py(bp), os.path.getsize(bp))
+        raise AssertionError("traversal not blocked")
+    except S.JobError as e:
+        assert e.category == "unsafe_path"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_")]
