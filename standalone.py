@@ -16,7 +16,7 @@ to the selected worker over the authenticated channel; it is passed
 to 7z via a pty prompt (never argv/logs), scrubbed from all output,
 and cleared after the job. Job folder is always cleaned up.
 """
-import asyncio, json, os, shutil, subprocess, sys, tempfile, time
+import asyncio, json, os, shutil, subprocess, sys, tempfile, threading, time
 
 # ==== Anonn worker safety core =====================================
 # KEEP IN SYNC: anonn-worker-deploy/main.py, anonn-worker-deploy/
@@ -72,15 +72,25 @@ def _scrub(text, password):
     return text
 
 
+def _error_type(exc):
+    """Sanitized exception class name only: never the message, which
+    can carry paths, tokens or the archive password."""
+    return _re.sub(r"[^A-Za-z0-9_]", "", type(exc).__name__)[:64] \
+        or "Exception"
+
+
 def error_dict(exc, password=None):
     if isinstance(exc, JobError):
         d = exc.as_dict()
         d["error"] = _scrub(d["error"], password)[:300]
+        d["error_type"] = _error_type(exc)
         return d
     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
-        return JobError("timeout").as_dict()
+        d = JobError("timeout").as_dict()
+        d["error_type"] = _error_type(exc)
+        return d
     d = JobError("server_failure").as_dict()
-    d["error"] = _scrub(exc, password)[:300] or d["error"]
+    d["error_type"] = _error_type(exc)
     return d
 
 
@@ -507,6 +517,64 @@ def claim_session(base):
     raise JobError("server_busy")
 
 
+UPLOAD_LIMIT = int(1.95 * 1024 ** 3)  # Telegram bot cap is 2 GB
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Reporter:
+    """Writes live progress for the worker's /job-progress endpoint and
+    notices the cancel flag written by /job-cancel."""
+
+    def __init__(self, path):
+        self.path, self.last, self.phase = path, 0.0, None
+
+    def check(self):
+        if self.path and os.path.exists(self.path + ".cancel"):
+            raise Cancelled()
+
+    def __call__(self, phase, done=0, total=0, files=0, files_total=0):
+        self.check()
+        now = time.time()
+        if not self.path or (phase == self.phase and now - self.last < 1):
+            return
+        self.phase, self.last = phase, now
+        try:
+            with open(self.path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"phase": phase, "done": int(done),
+                           "total": int(total), "files": files,
+                           "files_total": files_total}, f)
+            os.replace(self.path + ".tmp", self.path)
+        except OSError:
+            pass  # progress is cosmetic
+
+
+def split_output(path, part_size=UPLOAD_LIMIT):
+    """Split an oversized output into .001/.002 parts, freeing disk as
+    little as possible: original is removed once all parts exist."""
+    size = os.path.getsize(path)
+    if size <= part_size:
+        return [path]
+    ensure_disk(size, os.path.dirname(path))
+    parts = []
+    with open(path, "rb") as src:
+        for idx in range(1, -(-size // part_size) + 1):
+            part = f"{path}.{idx:03d}"
+            left = part_size
+            with open(part, "xb") as out:
+                while left:
+                    chunk = src.read(min(8 * 1024 * 1024, left))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    left -= len(chunk)
+            parts.append(part)
+    os.unlink(path)
+    return parts
+
+
 async def main():
     job_path = sys.argv[1]
     with open(job_path, encoding="utf-8") as f:
@@ -520,9 +588,12 @@ async def main():
                          or job.get("owner_admin_exempt"))
     max_extracted = int(job.get("max_extracted_bytes") or 0)
     sent = 0
+    split_files = []
     tmp = tempfile.mkdtemp(prefix="anonn-standalone-")
     client = None
     session_lock = None
+    report = Reporter(job.get("progress_file"))
+    stop_sampler = threading.Event()
     try:
         from telethon import TelegramClient
         token = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -539,7 +610,10 @@ async def main():
             int(p.get("size") or 0) for p in job.get("parts") or [])
         ensure_disk(hinted, tmp)
         parts = []
+        got = 0
+        report("downloading", 0, hinted)
         for i, p in enumerate(job["parts"]):
+            report.check()
             msg = await client.get_messages(p["chat_id"],
                                             ids=p["message_id"])
             if not msg:
@@ -547,10 +621,13 @@ async def main():
                                "Source message not found.")
             name = os.path.basename(p.get("name") or f"part{i}.zip")
             path = await client.download_media(
-                msg, file=os.path.join(tmp, name))
+                msg, file=os.path.join(tmp, name),
+                progress_callback=lambda done, total, base=got: report(
+                    "downloading", base + done, hinted or total))
             if not path or not os.path.isfile(path):
                 raise JobError("server_failure", "Download failed.")
             parts.append(path)
+            got += os.path.getsize(path)
         archive_bytes = sum(os.path.getsize(p) for p in parts)
         src = sorted(parts)[0] if len(parts) > 1 else parts[0]
         seven = shutil.which("7z") or shutil.which("7zz")
@@ -559,6 +636,7 @@ async def main():
         # Preview gate runs for BOTH modes: traversal/symlink/count/
         # depth/ratio/size caps and password check happen before a
         # single byte is extracted.
+        report("reading")
         entries = list_archive(seven, src, password=password)
         info = validate_entries(entries, archive_bytes, limits_exempt,
                                 max_extracted)
@@ -578,32 +656,86 @@ async def main():
             need = info["total_extracted_bytes"]
         ensure_disk(need, tmp)
         dest = os.path.join(tmp, "out")
-        outputs = extract_archive(
-            seven, src, dest, password=password, selected=selected,
-            limits_exempt=limits_exempt,
-            max_extracted_bytes=max_extracted or need or 0)
+        report("extracting", 0, need)
+
+        def sample():
+            while not stop_sampler.wait(1):
+                try:
+                    report("extracting", _tree_usage(dest)[1], need)
+                except Cancelled:
+                    return  # main thread re-checks after extract
+        sampler = threading.Thread(target=sample, daemon=True)
+        sampler.start()
+        try:
+            outputs = extract_archive(
+                seven, src, dest, password=password, selected=selected,
+                limits_exempt=limits_exempt,
+                max_extracted_bytes=max_extracted or need or 0)
+        finally:
+            stop_sampler.set()
+            sampler.join()
         if not outputs:
             raise JobError("bad_archive", "Nothing extracted.")
+        report.check()
+        # Split -> upload -> delete ONE output at a time: peak disk
+        # is extracted + ~1x the largest output (its parts), never
+        # parts for every oversized output at once. split_output
+        # deletes the original before its parts are uploaded.
+        total_up = sum(os.path.getsize(p) for p in outputs)
+        files_total = sum(
+            -(-os.path.getsize(p) // UPLOAD_LIMIT) for p in outputs)
+        done_up = 0
         for path in outputs:
-            await client.send_file(job["chat_id"], path,
-                                   force_document=True)
-            sent += 1
+            pieces = split_output(path)
+            if len(pieces) > 1:
+                split_files.append(
+                    {"name": os.path.basename(path),
+                     "parts": len(pieces)})
+            for piece in pieces:
+                report.check()
+                size = os.path.getsize(piece)
+                report("uploading", done_up, total_up, sent,
+                       files_total)
+                await client.send_file(
+                    job["chat_id"], piece, force_document=True,
+                    progress_callback=lambda done, total, base=done_up:
+                    report("uploading", base + done, total_up, sent,
+                           files_total))
+                done_up += size
+                sent += 1
+                try:
+                    os.unlink(piece)  # free disk before next split
+                except OSError:
+                    pass
         print(json.dumps({"ok": True, "sent": sent,
-                          "file_count": len(outputs), **info}))
+                          "file_count": files_total,
+                          "split_files": split_files, **info}))
+    except Cancelled:
+        print(json.dumps({"ok": False, "category": "cancelled",
+                          "cause": "user", "sent": sent,
+                          "split_files": split_files,
+                          "partial": bool(sent)}))
+        sys.exit(1)
     except JobError as e:
         d = e.as_dict()
+        d["error_type"] = _error_type(e)
+        if split_files:
+            d["split_files"] = split_files
         if sent:
             d.update(sent=sent, partial=True)
         print(json.dumps(d))
         sys.exit(1)
     except Exception as e:  # noqa: BLE001 - structured for the bot
         d = error_dict(e, password)
+        if split_files:
+            d["split_files"] = split_files
         if sent:
             d.update(sent=sent, partial=True)
         print(json.dumps(d))
         sys.exit(1)
     finally:
         password = None
+        stop_sampler.set()
         shutil.rmtree(tmp, ignore_errors=True)
         if client is not None:
             try:

@@ -328,6 +328,110 @@ def test_http_remote_extract_categories():
         srv.shutdown()
 
 
+def test_progress_reporter_cancel_and_path():
+    path = W.progress_path("../../evil-job")
+    assert os.path.dirname(path) == os.path.abspath(W.WORK_DIR)
+    assert "evil" not in os.path.basename(path)
+    rep = S.Reporter(path)
+    rep("downloading", 50, 100, 0, 2)
+    with open(path, encoding="utf-8") as f:
+        assert json.load(f) == {"phase": "downloading", "done": 50,
+                                "total": 100, "files": 0,
+                                "files_total": 2}
+    open(path + ".cancel", "w").close()
+    try:
+        rep.check()
+        raise AssertionError("cancel flag ignored")
+    except S.Cancelled:
+        pass
+    W.progress_clear(path)
+    assert not os.path.exists(path)
+    assert not os.path.exists(path + ".cancel")
+
+
+def test_progress_endpoint_and_cancel_http():
+    srv, base = _serve()
+    job_id = "prog-1"
+    path = W.progress_path(job_id)
+    try:
+        assert W.registry_begin(job_id) is None
+        S.Reporter(path)("extracting", 3, 10, 1, 4)
+        req = urllib.request.Request(
+            base + "/job-progress?id=" + job_id,
+            headers={"Authorization": "Bearer " + "test-" + "secret"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            assert json.loads(r.read())["phase"] == "extracting"
+        try:
+            urllib.request.urlopen(
+                base + "/job-progress?id=" + job_id, timeout=10)
+            raise AssertionError("progress without auth served")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        auth = {"Authorization": "Bearer " + "test-" + "secret",
+                "Content-Type": "application/json"}
+        code, raw, _ = _post(base + "/job-cancel",
+                             json.dumps({"job_id": job_id}).encode(),
+                             auth)
+        assert code == 200 and json.loads(raw)["cancelling"] is True
+        assert os.path.exists(path + ".cancel")
+        code, raw, _ = _post(base + "/job-cancel",
+                             json.dumps({"job_id": "nope"}).encode(),
+                             auth)
+        assert json.loads(raw)["cancelling"] is False
+        assert not os.path.exists(W.progress_path("nope") + ".cancel")
+    finally:
+        W.registry_finish(job_id, {"ok": True})
+        W.progress_clear(path)
+        srv.shutdown()
+
+
+def test_split_output_small_part_size():
+    src = os.path.join(_TMP, "big.bin")
+    data = bytes(range(256)) * 10  # 2560 bytes
+    with open(src, "wb") as f:
+        f.write(data)
+    parts = S.split_output(src, part_size=1000)
+    assert [os.path.basename(p) for p in parts] == [
+        "big.bin.001", "big.bin.002", "big.bin.003"]
+    assert not os.path.exists(src)  # original deleted before upload
+    joined = b"".join(open(p, "rb").read() for p in parts)
+    assert joined == data
+    small = os.path.join(_TMP, "small.bin")
+    open(small, "wb").write(b"hi")
+    assert S.split_output(small, part_size=1000) == [small]
+    assert os.path.exists(small)
+
+
+def test_error_type_sanitized_no_message():
+    for mod in (W, S):
+        d = mod.error_dict(RuntimeError("hunter2 at /secret/path"),
+                           password="hunter2")
+        assert d["error_type"] == "RuntimeError"
+        assert d["category"] == "server_failure"
+        assert "hunter2" not in json.dumps(d)
+        assert "/secret/path" not in json.dumps(d)
+        d = mod.error_dict(mod.JobError("disk_full"))
+        assert d["error_type"] == "JobError"
+        d = mod.error_dict(TimeoutError("hunter2"))
+        assert d["error_type"] == "TimeoutError"
+        assert "hunter2" not in json.dumps(d)
+
+
+def test_claim_session_slots_under_base_dir():
+    base = os.path.join(_TMP, "bot.session")  # Modal: /tmp/bot.session
+    p1, h1 = S.claim_session(base)
+    p2, h2 = S.claim_session(base)
+    try:
+        assert os.path.basename(p1) == "bot-s1.session"
+        assert os.path.basename(p2) == "bot-s2.session"
+        assert os.path.dirname(p1) == _TMP
+    finally:
+        h1.close(); h2.close()
+    p3, h3 = S.claim_session(base)  # slot reused, login persists
+    assert os.path.basename(p3) == "bot-s1.session"
+    h3.close()
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_")]

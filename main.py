@@ -55,6 +55,7 @@ Endpoints:
 """
 import hashlib
 import hmac
+import urllib.parse
 import json
 import os
 import shutil
@@ -352,15 +353,25 @@ def _scrub(text, password):
     return text
 
 
+def _error_type(exc):
+    """Sanitized exception class name only: never the message, which
+    can carry paths, tokens or the archive password."""
+    return _re.sub(r"[^A-Za-z0-9_]", "", type(exc).__name__)[:64] \
+        or "Exception"
+
+
 def error_dict(exc, password=None):
     if isinstance(exc, JobError):
         d = exc.as_dict()
         d["error"] = _scrub(d["error"], password)[:300]
+        d["error_type"] = _error_type(exc)
         return d
     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
-        return JobError("timeout").as_dict()
+        d = JobError("timeout").as_dict()
+        d["error_type"] = _error_type(exc)
+        return d
     d = JobError("server_failure").as_dict()
-    d["error"] = _scrub(exc, password)[:300] or d["error"]
+    d["error_type"] = _error_type(exc)
     return d
 
 
@@ -744,6 +755,20 @@ def _registry_prune():
         _registry.pop(next(iter(_registry)), None)
 
 
+def progress_path(job_id):
+    """Per-job progress file; hashed so a job_id can't escape WORK_DIR."""
+    digest = hashlib.sha256(str(job_id).encode()).hexdigest()[:32]
+    return os.path.abspath(os.path.join(WORK_DIR, f"prog-{digest}"))
+
+
+def progress_clear(path):
+    for suffix in ("", ".tmp", ".cancel"):
+        try:
+            os.unlink(path + suffix)
+        except OSError:
+            pass
+
+
 def registry_begin(job_id):
     """None = you own this job, run it. Dict = duplicate: either
     still running or the cached finished result (never re-run)."""
@@ -1102,8 +1127,8 @@ def make_handler():
         def do_HEAD(self): self.do_GET()
         def do_GET(self):
             try: return self._get()
-            except Exception:
-                return self._send(200,{"ok":True,"worker_id":WORKER_ID}) if self.path.split("?")[0] in ("/","/health","/status") else self._send(500,{"error":"internal"})
+            except Exception as e:
+                return self._send(200,{"ok":True,"worker_id":WORKER_ID}) if self.path.split("?")[0] in ("/","/health","/status") else self._send(500,{"error":"internal","error_type":_error_type(e),"category":"server_failure"})
         def _get(self):
             path=self.path.split("?")[0]
             if path in ("/", "/health", "/status"):
@@ -1125,6 +1150,17 @@ def make_handler():
                     "password_standalone": True,
                     "error_categories": sorted(ERROR_INFO),
                     **system_metrics()})
+            if path == "/job-progress":
+                if not self._authorized():
+                    return self._send(401, {"error": "unauthorized"})
+                query = urllib.parse.parse_qs(
+                    urllib.parse.urlsplit(self.path).query)
+                job_id = (query.get("id") or [""])[0]
+                try:
+                    with open(progress_path(job_id), encoding="utf-8") as f:
+                        return self._send(200, json.load(f))
+                except (OSError, ValueError):
+                    return self._send(200, {})
             if path.startswith("/fl/"):
                 return self._file_link_download(path[4:])
             if path.startswith("/d/") and "/" in path[3:]:
@@ -1405,14 +1441,36 @@ def make_handler():
             with _lock:
                 _state["egress_bytes"] += length
 
+        def _authorized(self):
+            return bool(SECRET) and hmac.compare_digest(
+                f"Bearer {SECRET}",
+                self.headers.get("Authorization", ""))
+
+        def _job_cancel(self):
+            if not self._authorized():
+                return self._send(401, {"error": "unauthorized"})
+            try:
+                n = min(int(self.headers.get("Content-Length") or 0), 10_000)
+                job_id = json.loads(self.rfile.read(n))["job_id"]
+            except Exception:
+                return self._send(400, {"error": "bad request"})
+            with _lock:
+                running = (_registry.get(str(job_id)) or {}).get(
+                    "status") == "running"
+            if running:
+                open(progress_path(job_id) + ".cancel", "w").close()
+            return self._send(200, {"ok": True, "cancelling": running})
+
         def do_POST(self):
             try: return self._post()
-            except Exception: return self._send(500,{"error":"internal"})
+            except Exception as e: return self._send(500,{"error":"internal","error_type":_error_type(e),"category":"server_failure"})
         def _post(self):
             if self.path.split("?")[0] == "/remote-extract":
                 return self._remote_extract()
             if self.path.split("?")[0] == "/standalone-extract":
                 return self._standalone_extract()
+            if self.path.split("?")[0] == "/job-cancel":
+                return self._job_cancel()
             if self.path.split("?")[0] in ("/admin/clean","/admin/restart"):
                 if not SECRET or not hmac.compare_digest(f"Bearer {SECRET}",self.headers.get("Authorization","")):
                     return self._send(401,{"error":"unauthorized"})
@@ -1512,6 +1570,14 @@ def make_handler():
             ok = False
             try:
                 fd, tmp = tempfile.mkstemp(dir=WORK_DIR, suffix=".json")
+                if job_id:
+                    progress_clear(progress_path(job_id))
+                    raw = json.dumps(
+                        {**payload, "progress_file": progress_path(job_id)}
+                    ).encode()
+                else:
+                    payload.pop("progress_file", None)
+                    raw = json.dumps(payload).encode()
                 with os.fdopen(fd, "wb") as f:
                     f.write(raw)
                 r = subprocess.run([sys.executable, script, tmp],
@@ -1523,8 +1589,9 @@ def make_handler():
                     ok = True
                     registry_finish(job_id, result)
                     return self._send(200, result)
-                result = result or error_dict(JobError(
-                    "server_failure", (r.stderr or "")[-200:]))
+                # stderr can carry paths/secrets: category only.
+                result = result or error_dict(
+                    JobError("server_failure"))
                 if "category" not in result:
                     result = {**error_dict(JobError("server_failure")),
                               **result}
@@ -1548,6 +1615,8 @@ def make_handler():
                 return self._send(500, d)
             finally:
                 _extract_slot_release(ok)
+                if job_id:
+                    progress_clear(progress_path(job_id))
                 if tmp:
                     try: os.unlink(tmp)
                     except OSError: pass
