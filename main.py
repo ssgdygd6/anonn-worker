@@ -310,6 +310,7 @@ def _safe_join(base, name):
 #   cause=user   -> archive/password problem, not refundable
 #   cause=none   -> duplicate/cancelled bookkeeping, bot decides
 import re as _re
+import signal as _signal
 
 ERROR_INFO = {
     "server_failure": ("server", True, "Server problem — please retry."),
@@ -547,15 +548,169 @@ def classify_7z_failure(output, password_supplied):
     return "server_failure"
 
 
+
+def _proc_stat(pid):
+    """(state, pgrp, start_ticks) from /proc/<pid>/stat, or None.
+    comm may contain spaces/parens, so parse after the last ')'.
+    start_ticks (field 22) identifies this exact process instance:
+    a reused pid has different ticks."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as f:
+            raw = f.read()
+        rest = raw.rsplit(b")", 1)[1].split()
+        # rest[0]=state(3) rest[2]=pgrp(5) rest[19]=starttime(22)
+        return rest[0].decode(), int(rest[2]), int(rest[19])
+    except Exception:
+        return None
+
+
+def _proc_identity(proc):
+    """Record (pid, pgid, /proc start ticks) right after spawn in
+    its own session, so a later kill can verify it is signalling
+    THIS job's process group, never a reused pid/pgid."""
+    stat = _proc_stat(proc.pid)
+    if stat is not None:
+        return (proc.pid, stat[1], stat[2])
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = proc.pid
+    return (proc.pid, pgid, None)
+
+
+def _identity_matches(pid, pgid, ticks, allow_zombie=False):
+    """True only if pid is still the recorded instance in the
+    recorded group. With no /proc (non-Linux) ticks is None and we
+    fall back to a live getpgid match; ticks recorded but /proc now
+    unreadable/mismatched means gone or reused: do not signal."""
+    stat = _proc_stat(pid)
+    if stat is None:
+        if ticks is not None:
+            return False
+        try:
+            return os.getpgid(pid) == pgid
+        except OSError:
+            return False
+    if ticks is None:
+        return False  # /proc exists but spawn identity unverifiable
+    state, pgrp, start = stat
+    if pgrp != pgid or start != ticks:
+        return False
+    return allow_zombie or state != "Z"
+
+
+def _group_members(pgid):
+    """{pid: start_ticks} for live (non-zombie) members of pgid."""
+    members = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return members
+    for name in names:
+        if not name.isdigit():
+            continue
+        stat = _proc_stat(int(name))
+        if stat is not None and stat[1] == pgid and stat[0] != "Z":
+            members[int(name)] = stat[2]
+    return members
+
+
+def _kill_process_group(proc, identity):
+    """SIGKILL only this job's identity-verified process group
+    (timeout/zip-bomb path). Never signal by process name. If the
+    group cannot be verified but our direct child is still running
+    (unreaped, so its pid cannot have been reused), kill just it."""
+    pid, pgid, ticks = identity
+    if _identity_matches(pid, pgid, ticks, allow_zombie=True):
+        try:
+            os.killpg(pgid, _signal.SIGKILL)
+        except OSError:
+            pass
+    elif proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=10)
+    except Exception:
+        pass
+
+
+def _terminate_process_group(proc, identity, grace=2.0):
+    """Cancel path: SIGTERM only this job's identity-verified
+    process group, wait ~grace for every recorded member (leader
+    may die first while a child lingers), then SIGKILL the group
+    anchored by a re-verified surviving member. If the leader is
+    gone/reused, the group is never signalled blind."""
+    pid, pgid, ticks = identity
+    if not _identity_matches(pid, pgid, ticks, allow_zombie=True):
+        if proc.poll() is None:
+            # Still our unreaped child: direct signals are safe.
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=max(0.0, grace))
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+        return
+    members = _group_members(pgid)
+    if ticks is not None:
+        members.setdefault(pid, ticks)
+    try:
+        os.killpg(pgid, _signal.SIGTERM)
+    except OSError:
+        pass
+    deadline = time.time() + max(0.0, grace)
+    while True:
+        alive = {p: t for p, t in members.items()
+                 if _identity_matches(p, pgid, t)}
+        if alive:
+            # A verified member anchors the group (it never
+            # emptied), so members seen now are this job's too.
+            members.update(_group_members(pgid))
+            alive = {p: t for p, t in members.items()
+                     if _identity_matches(p, pgid, t)}
+        if not alive:
+            break
+        if time.time() >= deadline:
+            if any(_identity_matches(p, pgid, t, allow_zombie=True)
+                   for p, t in alive.items()):
+                try:
+                    os.killpg(pgid, _signal.SIGKILL)
+                except OSError:
+                    pass
+            break
+        time.sleep(0.05)
+    try:
+        proc.wait(timeout=10)
+    except Exception:
+        pass
+
+
 def run_7z(args, password=None, timeout=3600, monitor_dir=None,
-           limits_exempt=False, max_extracted_bytes=0):
+           limits_exempt=False, max_extracted_bytes=0,
+           cancel_check=None):
     """Run 7z, optionally with a password that NEVER touches argv
     (visible in `ps` to other host users), logs, or the returned
     output. Bare `-p` makes 7z prompt; we answer on a pty with echo
     disabled (covers stdin- and tty-reading builds). While it runs,
     the output tree is polled: extracted-size / file-count caps kill
     the process mid-write, so a zip bomb cannot fill the disk first
-    and get rejected after. Returns (returncode, scrubbed_output)."""
+    and get rejected after. Returns (returncode, scrubbed_output). cancel_check (bool
+    callable) is polled every loop (<=0.2s); on cancel only
+    this job's identity-verified process group gets SIGTERM,
+    ~2s grace, then SIGKILL, and JobError('cancelled') is
+    raised instead of waiting for 7z to finish."""
     cmd = list(args)
     if password:
         idx = cmd.index("--") if "--" in cmd else len(cmd)
@@ -564,6 +719,8 @@ def run_7z(args, password=None, timeout=3600, monitor_dir=None,
     if monitor_dir and not cap:
         # No explicit cap: disk itself is the hard ceiling.
         cap = max(0, disk_free_bytes(monitor_dir) - DISK_RESERVE_BYTES)
+    if cancel_check is not None and cancel_check():
+        raise JobError("cancelled")
     master = slave = None
     if password:
         import pty as _pty
@@ -592,11 +749,16 @@ def run_7z(args, password=None, timeout=3600, monitor_dir=None,
             stderr=subprocess.STDOUT, close_fds=True,
             start_new_session=True)
         fd = proc.stdout.fileno()
+    identity = _proc_identity(proc)  # pid+pgid+start ticks
     import select as _select
     buf, deadline, last_poll = b"", time.time() + timeout, 0.0
     failure = None
     try:
         while True:
+            if cancel_check is not None \
+                    and proc.poll() is None and cancel_check():
+                failure = JobError("cancelled")
+                break
             r, _, _ = _select.select([fd], [], [], 0.2)
             if r:
                 try:
@@ -636,17 +798,18 @@ def run_7z(args, password=None, timeout=3600, monitor_dir=None,
                     break
     finally:
         if failure is not None or proc.poll() is None:
+            if failure is not None and \
+                    failure.category == "cancelled":
+                # Instant but safe: TERM only this job's verified
+                # group, grace, then KILL (see helper).
+                _terminate_process_group(proc, identity, grace=2.0)
+            else:
+                _kill_process_group(proc, identity)
+        else:
             try:
-                os.killpg(proc.pid, 9)
+                proc.wait(timeout=10)
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        try:
-            proc.wait(timeout=10)
-        except Exception:
-            pass
+                pass
         if master is not None:
             try:
                 os.close(master)
@@ -663,12 +826,14 @@ def run_7z(args, password=None, timeout=3600, monitor_dir=None,
     return proc.returncode, out
 
 
-def list_archive(seven, src, password=None, timeout=1800):
+def list_archive(seven, src, password=None, timeout=1800,
+                 cancel_check=None):
     """7z -slt listing -> entries [{name,size,encrypted,is_dir,
     symlink,hardlink}]. Password (header-encrypted archives) goes
     through run_7z's pty prompt, never argv."""
     rc, out = run_7z([seven, "l", "-slt", "--", src],
-                     password=password, timeout=timeout)
+                     password=password, timeout=timeout,
+                     cancel_check=cancel_check)
     if rc != 0:
         raise JobError(classify_7z_failure(out, bool(password)))
     entries, cur, in_files = [], {}, False
@@ -722,10 +887,12 @@ def list_archive(seven, src, password=None, timeout=1800):
 
 def extract_archive(seven, src, dest, password=None, selected=None,
                     limits_exempt=False, max_extracted_bytes=0,
-                    timeout=3600):
+                    timeout=3600, cancel_check=None):
     """Validate-then-extract with caps enforced while writing.
     Caller validates entries + disk first (preview gate); this
     re-checks selected names and scans the result for links."""
+    if cancel_check is not None and cancel_check():
+        raise JobError("cancelled")
     os.makedirs(dest, exist_ok=True)
     cmd = [seven, "x", "-y", f"-o{dest}", "--", src]
     for name in (selected or []):
@@ -736,9 +903,12 @@ def extract_archive(seven, src, dest, password=None, selected=None,
         cmd.append(name)
     rc, out = run_7z(cmd, password=password, timeout=timeout,
                      monitor_dir=dest, limits_exempt=limits_exempt,
-                     max_extracted_bytes=max_extracted_bytes)
+                     max_extracted_bytes=max_extracted_bytes,
+                     cancel_check=cancel_check)
     if rc != 0:
         raise JobError(classify_7z_failure(out, bool(password)))
+    if cancel_check is not None and cancel_check():
+        raise JobError("cancelled")
     return scan_extracted(dest, limits_exempt, max_extracted_bytes)
 # ==== end safety core ==============================================
 
@@ -820,6 +990,33 @@ def _extract_slot_release(ok):
         _state["active"] = max(0, _state["active"] - 1)
         _state["active_extracts"] = max(0, _state["active_extracts"] - 1)
         _state["done" if ok else "failed"] += 1
+
+
+def _run_standalone_process(script, job_path, timeout=7200):
+    """Spawn standalone.py in its OWN session/process group and
+    wait with a timeout. On timeout (or any interruption) only
+    that job's identity-verified group gets SIGTERM, ~2s grace,
+    then SIGKILL -- a hung standalone/7z child can never outlive
+    the job, and no other job's processes are touched. Returns
+    (returncode, stdout); raises subprocess.TimeoutExpired."""
+    proc = subprocess.Popen(
+        [sys.executable, script, job_path],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True)
+    identity = _proc_identity(proc)  # pid+pgid+start ticks
+    try:
+        stdout, _stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(proc, identity, grace=2.0)
+        try:
+            proc.communicate(timeout=10)  # drain pipes, reap
+        except Exception:
+            pass
+        raise
+    except BaseException:
+        _terminate_process_group(proc, identity, grace=2.0)
+        raise
+    return proc.returncode, stdout
 
 
 # ---------- job handlers: add real bot work here ----------
@@ -1581,12 +1778,11 @@ def make_handler():
                     raw = json.dumps(payload).encode()
                 with os.fdopen(fd, "wb") as f:
                     f.write(raw)
-                r = subprocess.run([sys.executable, script, tmp],
-                                   capture_output=True, text=True,
-                                   timeout=7200)
-                lines = [l for l in r.stdout.strip().splitlines() if l]
+                returncode, stdout = _run_standalone_process(
+                    script, tmp, timeout=7200)
+                lines = [l for l in stdout.strip().splitlines() if l]
                 result = json.loads(lines[-1]) if lines else {}
-                if r.returncode == 0 and result.get("ok"):
+                if returncode == 0 and result.get("ok"):
                     ok = True
                     registry_finish(job_id, result)
                     return self._send(200, result)

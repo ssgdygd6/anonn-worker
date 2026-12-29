@@ -3,6 +3,8 @@
 python3 tests/test_worker_safety.py  (or pytest)"""
 import json
 import os
+import subprocess
+import time
 import stat
 import sys
 import tempfile
@@ -19,7 +21,7 @@ import main as W  # noqa: E402
 import standalone as S  # noqa: E402
 
 FAKE7Z = r'''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, signal, subprocess, sys, time
 argv_file = os.environ.get("FAKE7Z_ARGV")
 if argv_file:
     open(argv_file, "a").write(json.dumps(sys.argv) + "\n")
@@ -35,6 +37,10 @@ if pw:
         sys.exit(2)
 mode = sys.argv[1]
 behavior = os.environ.get("FAKE7Z_BEHAVIOR", "ok")
+src = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else ""
+src_base = os.path.basename(src)
+if mode == "l" and "slowlist" in src_base:
+    time.sleep(8)  # listing that only cancel can cut short
 if mode == "l":
     entries = json.loads(os.environ.get("FAKE7Z_ENTRIES", "[]"))
     print("Path = archive.zip\nType = zip\n----------")
@@ -45,7 +51,25 @@ if mode == "l":
     sys.exit(0)
 dest = [a[2:] for a in sys.argv if a.startswith("-o")][0]
 os.makedirs(dest, exist_ok=True)
-if behavior == "bomb":
+if "slow" in src_base or "stubborn" in src_base:
+    # Slow extract with a child process in the same group: cancel
+    # must kill BOTH, and only this job's group. "keep" finishes
+    # sooner with exact output; "stubborn" ignores SIGTERM.
+    if "stubborn" in src_base:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"])
+    with open(dest + ".pids", "w") as f:
+        f.write(f"{os.getpid()} {child.pid}")
+    time.sleep(2 if "keep" in src_base else 8)
+    try:
+        child.terminate()
+        child.wait(timeout=5)
+    except Exception:
+        pass
+    with open(os.path.join(dest, "hello.txt"), "w") as f:
+        f.write("keep-exact" if "keep" in src_base else "hi")
+elif behavior == "bomb":
     with open(os.path.join(dest, "big.bin"), "wb") as f:
         f.write(b"\0" * (5 * 1024 * 1024))
     time.sleep(3)
@@ -341,10 +365,18 @@ def test_progress_reporter_cancel_and_path():
         assert json.load(f) == {"phase": "downloading", "done": 50,
                                 "total": 100, "files": 0,
                                 "files_total": 2}
+    assert rep.cancelled() is False
     open(path + ".cancel", "w").close()
+    assert rep.cancelled() is True
     try:
         rep.check()
         raise AssertionError("cancel flag ignored")
+    except S.Cancelled:
+        pass
+    # download/upload progress callbacks go through __call__
+    try:
+        rep("uploading", 1, 10, 0, 1)
+        raise AssertionError("cancel flag ignored by callback")
     except S.Cancelled:
         pass
     W.progress_clear(path)
@@ -403,6 +435,28 @@ def test_split_output_small_part_size():
     open(small, "wb").write(b"hi")
     assert S.split_output(small, part_size=1000) == [small]
     assert os.path.exists(small)
+    # cancel before splitting: nothing touched
+    src2 = os.path.join(_TMP, "big2.bin")
+    with open(src2, "wb") as f:
+        f.write(data)
+    try:
+        S.split_output(src2, part_size=1000, cancel_check=lambda: True)
+        raise AssertionError("split ignored cancel")
+    except S.Cancelled:
+        pass
+    assert os.path.exists(src2)
+    assert not os.path.exists(src2 + ".001")
+    # cancel landing mid-split: original still intact
+    calls = {"n": 0}
+    def cancel_soon():
+        calls["n"] += 1
+        return calls["n"] > 3
+    try:
+        S.split_output(src2, part_size=1000, cancel_check=cancel_soon)
+        raise AssertionError("split ignored mid-split cancel")
+    except S.Cancelled:
+        pass
+    assert os.path.exists(src2)  # deleted only once all parts exist
 
 
 def test_error_type_sanitized_no_message():
@@ -433,6 +487,158 @@ def test_claim_session_slots_under_base_dir():
     p3, h3 = S.claim_session(base)  # slot reused, login persists
     assert os.path.basename(p3) == "bot-s1.session"
     h3.close()
+
+
+
+def _assert_pids_dead(pids_file):
+    pids = [int(x) for x in open(pids_file).read().split()]
+    assert pids, pids_file
+    deadline = time.time() + 3
+    alive = pids
+    while time.time() < deadline:
+        alive = []
+        for pid in pids:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                alive.append(pid)
+                continue
+            try:  # zombie = dead, just not reaped yet
+                state = open(f"/proc/{pid}/stat", "rb").read() \
+                    .rsplit(b")", 1)[1].split()[0]
+            except OSError:
+                continue
+            if state != b"Z":
+                alive.append(pid)
+        if not alive:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"leftover processes {alive} from {pids_file}")
+
+
+def test_cancel_one_extract_other_completes_exact():
+    # Two concurrent slow extracts (standalone + worker modules):
+    # cancelling one mid-extract kills only its process group,
+    # quickly; the other finishes with exact output.
+    seven = fake7z()
+    cancel_event = threading.Event()
+    results = {}
+
+    def run(name, mod, src, dest, cancel_check):
+        start = time.time()
+        try:
+            outputs = mod.extract_archive(
+                seven, src, dest, cancel_check=cancel_check)
+            results[name] = ("ok", time.time() - start, outputs)
+        except (W.JobError, S.JobError) as e:
+            results[name] = (e.category, time.time() - start, None)
+
+    dest_cancel = os.path.join(_TMP, "out-slow-cancel")
+    dest_keep = os.path.join(_TMP, "out-slow-keep")
+    threads = [
+        threading.Thread(target=run, args=(
+            "cancel", S, "slow-cancel.zip", dest_cancel,
+            cancel_event.is_set)),
+        threading.Thread(target=run, args=(
+            "keep", W, "slow-keep.zip", dest_keep, lambda: False)),
+    ]
+    for t in threads:
+        t.start()
+    time.sleep(0.5)
+    cancel_event.set()
+    for t in threads:
+        t.join(timeout=10)
+        assert not t.is_alive(), "extract thread hung after cancel"
+    category, elapsed, _ = results["cancel"]
+    assert category == "cancelled", results
+    assert elapsed < 4, elapsed  # fake extract sleeps 8s
+    status, _, outputs = results["keep"]
+    assert status == "ok", results
+    assert outputs == [os.path.join(dest_keep, "hello.txt")]
+    with open(outputs[0]) as f:
+        assert f.read() == "keep-exact"
+    _assert_pids_dead(dest_cancel + ".pids")  # leader + child gone
+    _assert_pids_dead(dest_keep + ".pids")
+
+
+def test_cancel_stubborn_7z_escalates_and_list_cancel():
+    seven = fake7z()
+    # SIGTERM-ignoring 7z: TERM, ~2s grace, then SIGKILL.
+    cancel_event = threading.Event()
+    threading.Timer(0.4, cancel_event.set).start()
+    dest = os.path.join(_TMP, "out-stubborn")
+    start = time.time()
+    expect_category(lambda: W.extract_archive(
+        seven, "stubborn.zip", dest,
+        cancel_check=cancel_event.is_set), "cancelled")
+    elapsed = time.time() - start
+    assert 2.0 <= elapsed < 6, elapsed  # grace honoured, not 8s
+    _assert_pids_dead(dest + ".pids")
+    # Slow listing is cut short the same way.
+    cancel_event = threading.Event()
+    threading.Timer(0.4, cancel_event.set).start()
+    start = time.time()
+    expect_category(lambda: S.list_archive(
+        seven, "slowlist.zip", cancel_check=cancel_event.is_set),
+        "cancelled")
+    assert time.time() - start < 4
+    # Already-cancelled: 7z is never even spawned.
+    expect_category(lambda: S.extract_archive(
+        seven, "slow-cancel.zip", os.path.join(_TMP, "out-precancel"),
+        cancel_check=lambda: True), "cancelled")
+    assert not os.path.exists(
+        os.path.join(_TMP, "out-precancel") + ".pids")
+
+
+def test_terminate_group_identity_guard():
+    # A recorded identity whose start ticks do not match the live
+    # process (pid reuse) must never be signalled.
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True)
+    dummy = subprocess.Popen([sys.executable, "-c", "pass"])
+    dummy.wait()
+    try:
+        pid, pgid, ticks = S._proc_identity(sleeper)
+        assert pid == sleeper.pid and pgid == sleeper.pid and ticks
+        S._terminate_process_group(
+            dummy, (pid, pgid, ticks + 1), grace=0.2)
+        assert sleeper.poll() is None  # wrong identity: untouched
+        S._terminate_process_group(sleeper, (pid, pgid, ticks),
+                                   grace=2.0)
+        assert sleeper.poll() is not None
+    finally:
+        if sleeper.poll() is None:
+            sleeper.kill()
+            sleeper.wait()
+
+
+def test_standalone_process_timeout_kills_only_its_group():
+    script = os.path.join(_TMP, "fake_standalone.py")
+    with open(script, "w") as f:
+        f.write(
+            "import json, os, subprocess, sys, time\n"
+            "if 'slow' in sys.argv[1]:\n"
+            "    child = subprocess.Popen([sys.executable, '-c',"
+            " 'import time; time.sleep(30)'])\n"
+            "    open(sys.argv[1] + '.pids', 'w').write("
+            "f'{os.getpid()} {child.pid}')\n"
+            "    time.sleep(30)\n"
+            "print(json.dumps({'ok': True, 'sent': 1}))\n")
+    rc, out = W._run_standalone_process(
+        script, os.path.join(_TMP, "fast.json"), timeout=10)
+    assert rc == 0 and json.loads(out) == {"ok": True, "sent": 1}
+    slow_job = os.path.join(_TMP, "slow.json")
+    start = time.time()
+    try:
+        W._run_standalone_process(script, slow_job, timeout=0.6)
+        raise AssertionError("timeout not raised")
+    except subprocess.TimeoutExpired:
+        pass
+    assert time.time() - start < 4  # TERM/grace/KILL, not 30s
+    _assert_pids_dead(slow_job + ".pids")  # leader + child gone
 
 
 if __name__ == "__main__":
