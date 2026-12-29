@@ -641,6 +641,273 @@ def test_standalone_process_timeout_kills_only_its_group():
     _assert_pids_dead(slow_job + ".pids")  # leader + child gone
 
 
+def _cache_part(tmp_name, data, chat=1, msg=2, name="a.zip"):
+    path = os.path.join(_TMP, tmp_name)
+    with open(path, "wb") as f:
+        f.write(data)
+    part = {"chat_id": chat, "message_id": msg, "name": name,
+            "size": len(data)}
+    return part, path
+
+
+def test_archive_cache_store_lookup_and_key():
+    root = os.path.join(_TMP, "cache-basic")
+    part, path = _cache_part("cache-a.zip", b"x" * 100)
+    part2, path2 = _cache_part("cache-b.zip", b"y" * 50, msg=3,
+                               name="b.zip")
+    # key: parts identity only, order-insensitive, no password input
+    assert S.archive_cache_key([part, part2]) == \
+        S.archive_cache_key([part2, part])
+    assert S.archive_cache_key([part]) != S.archive_cache_key(
+        [dict(part, message_id=99)])
+    stored = S.archive_cache_store([part], [path], cache_dir=root)
+    assert stored["cached_bytes"] == 100
+    assert stored["cache_key"] == S.archive_cache_key([part])
+    meta = json.load(open(os.path.join(
+        root, stored["cache_key"], "meta.json")))
+    assert meta["parts"] == [{"name": "a.zip", "size": 100}]
+    assert meta["ttl"] == 2100 and meta["expires_at"] > meta["created"]
+    assert "password" not in json.dumps(meta)
+    assert "chat_id" not in json.dumps(meta)
+    # extract lookup requires the bot's key to match the computed key
+    assert S.archive_cache_lookup(
+        [part], expected_key="0" * 64, require_key=True,
+        cache_dir=root) is None
+    assert os.path.isdir(os.path.join(root, stored["cache_key"]))
+    hit = S.archive_cache_lookup(
+        [part], expected_key=stored["cache_key"], require_key=True,
+        cache_dir=root)
+    assert hit["cached_bytes"] == 100
+    assert open(hit["paths"][0], "rb").read() == b"x" * 100
+    # read-only in place; delete (successful extract) removes entry
+    assert not os.stat(hit["paths"][0]).st_mode & 0o222
+    assert S.archive_cache_delete(hit) is True
+    assert not os.path.exists(os.path.join(root, stored["cache_key"]))
+    # preview-style lookup (no key required) after a fresh store
+    S.archive_cache_store([part], [path], cache_dir=root)
+    hit = S.archive_cache_lookup([part], cache_dir=root)
+    assert hit and hit["paths"]
+    S._cache_release(hit)
+
+
+def test_archive_cache_expiry_mismatch_eviction():
+    root = os.path.join(_TMP, "cache-evict")
+    pa, fa = _cache_part("cache-ea.zip", b"a" * 100, msg=11)
+    pb, fb = _cache_part("cache-eb.zip", b"b" * 100, msg=12)
+    pc, fc = _cache_part("cache-ec.zip", b"c" * 100, msg=13)
+    # cap fits two: storing the third evicts the oldest
+    S.archive_cache_store([pa], [fa], cache_dir=root, now=1000,
+                          ttl=10000, max_bytes=250)
+    S.archive_cache_store([pb], [fb], cache_dir=root, now=1001,
+                          ttl=10000, max_bytes=250)
+    S.archive_cache_store([pc], [fc], cache_dir=root, now=1002,
+                          ttl=10000, max_bytes=250)
+    assert not os.path.exists(os.path.join(
+        root, S.archive_cache_key([pa])))
+    assert os.path.isdir(os.path.join(root, S.archive_cache_key([pb])))
+    assert os.path.isdir(os.path.join(root, S.archive_cache_key([pc])))
+    # archive bigger than the whole cap is never cached
+    big, fbig = _cache_part("cache-big.zip", b"z" * 300, msg=14)
+    assert S.archive_cache_store([big], [fbig], cache_dir=root,
+                                 max_bytes=250) is None
+    # disk reserve threatened -> not cached
+    assert S.archive_cache_store([pa], [fa], cache_dir=root,
+                                 reserve_bytes=10 ** 18) is None
+    # expiry: lookup after ttl is a clean miss and removes the entry
+    root2 = os.path.join(_TMP, "cache-expiry")
+    S.archive_cache_store([pa], [fa], cache_dir=root2, now=1000,
+                          ttl=10)
+    hit = S.archive_cache_lookup([pa], cache_dir=root2, now=1005)
+    assert hit is not None
+    S._cache_release(hit)
+    assert S.archive_cache_lookup([pa], cache_dir=root2,
+                                  now=1011) is None
+    assert not os.path.exists(os.path.join(
+        root2, S.archive_cache_key([pa])))
+    # sweep removes expired, keeps fresh
+    S.archive_cache_store([pa], [fa], cache_dir=root2, now=2000,
+                          ttl=10)
+    S.archive_cache_store([pb], [fb], cache_dir=root2, now=2005,
+                          ttl=10000)
+    S.archive_cache_sweep(root2, now=2011)
+    assert not os.path.exists(os.path.join(
+        root2, S.archive_cache_key([pa])))
+    assert os.path.isdir(os.path.join(root2, S.archive_cache_key([pb])))
+    # size mismatch (corrupt/truncated) -> miss + entry removed
+    hit = S.archive_cache_lookup([pb], cache_dir=root2, now=2012)
+    cached_file = hit["paths"][0]
+    S._cache_release(hit)
+    os.chmod(cached_file, 0o644)
+    with open(cached_file, "ab") as f:
+        f.write(b"extra")
+    assert S.archive_cache_lookup([pb], cache_dir=root2,
+                                  now=2013) is None
+    assert not os.path.exists(os.path.join(
+        root2, S.archive_cache_key([pb])))
+
+
+def test_archive_cache_lock_concurrency():
+    root = os.path.join(_TMP, "cache-lock")
+    part, path = _cache_part("cache-lock.zip", b"L" * 64, msg=21)
+    stored = S.archive_cache_store([part], [path], cache_dir=root)
+    # Entry locked by a running job: lookup/store/sweep all skip it
+    # (miss / no-cache / retained) instead of corrupting it.
+    handle = S._cache_lock_acquire(stored["cache_key"], root, 0)
+    assert handle is not None
+    try:
+        assert S.archive_cache_lookup(
+            [part], cache_dir=root, lock_timeout=0) is None
+        assert S.archive_cache_store(
+            [part], [path], cache_dir=root, lock_timeout=0) is None
+        S.archive_cache_sweep(root, now=time.time() + 99999)
+        assert os.path.isdir(os.path.join(root, stored["cache_key"]))
+    finally:
+        handle.close()
+    hit = S.archive_cache_lookup([part], cache_dir=root)
+    assert hit and open(hit["paths"][0], "rb").read() == b"L" * 64
+    S._cache_release(hit)
+    # Two concurrent stores of the same archive: serialized by the
+    # lock, final entry valid.
+    _p, path_b = _cache_part("cache-lock-b.zip", b"L" * 64, msg=21)
+    results = []
+    threads = [threading.Thread(target=lambda p=p: results.append(
+        S.archive_cache_store([part], [p], cache_dir=root,
+                              lock_timeout=10)))
+        for p in (path, path_b)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+        assert not t.is_alive()
+    assert any(results), results
+    hit = S.archive_cache_lookup([part], cache_dir=root)
+    assert hit and hit["cached_bytes"] == 64
+    S._cache_release(hit)
+
+
+def test_archive_cache_main_preview_extract_no_second_download():
+    import asyncio as _aio
+    import contextlib
+    import io
+    import types
+    root = os.path.join(_TMP, "cache-main")
+    data = b"archive-bytes!"
+    downloads, sends, starts, reports = [], [], [], []
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def start(self, bot_token=None):
+            starts.append(1)
+
+        async def get_messages(self, chat_id, ids=None):
+            return object()
+
+        async def download_media(self, msg, file=None,
+                                 progress_callback=None):
+            downloads.append(file)
+            with open(file, "wb") as f:
+                f.write(data)
+            if progress_callback:
+                progress_callback(len(data), len(data))
+            return file
+
+        async def send_file(self, chat_id, piece, **kw):
+            sends.append(piece)
+
+        async def disconnect(self):
+            pass
+
+    class RecReporter(S.Reporter):
+        def __call__(self, phase, done=0, total=0, files=0,
+                     files_total=0):
+            reports.append((phase, done, total))
+            return super().__call__(phase, done, total, files,
+                                    files_total)
+
+    bindir = os.path.join(_TMP, "cache-bin")
+    os.makedirs(bindir, exist_ok=True)
+    seven_path = os.path.join(bindir, "7z")
+    with open(seven_path, "w") as f:
+        f.write(FAKE7Z)
+    os.chmod(seven_path, 0o755)
+    saved_env = {k: os.environ.get(k) for k in (
+        "ARCHIVE_CACHE_DIR", "TELEGRAM_BOT_TOKEN", "TELEGRAM_API_ID",
+        "TELEGRAM_API_HASH", "TELEGRAM_SESSION_FILE", "PATH",
+        "FAKE7Z_ENTRIES")}
+    saved_argv, saved_reporter = sys.argv, S.Reporter
+    saved_telethon = sys.modules.get("telethon")
+    os.environ.update(
+        ARCHIVE_CACHE_DIR=root, TELEGRAM_BOT_TOKEN="test-token",
+        TELEGRAM_API_ID="1", TELEGRAM_API_HASH="test-hash",
+        TELEGRAM_SESSION_FILE=os.path.join(_TMP, "cache-bot.session"),
+        PATH=bindir + os.pathsep + os.environ.get("PATH", ""),
+        FAKE7Z_ENTRIES=json.dumps(
+            [{"name": "hello.txt", "size": 2}]))
+    sys.modules["telethon"] = types.SimpleNamespace(
+        TelegramClient=FakeClient)
+    S.Reporter = RecReporter
+
+    def run_job(mode, **extra):
+        job = {"mode": mode, "chat_id": 999, "size_bytes": len(data),
+               "parts": [{"chat_id": 1, "message_id": 2,
+                          "name": "a.zip", "size": len(data)}],
+               "progress_file": os.path.join(_TMP, "cache-prog")}
+        job.update(extra)
+        job_path = os.path.join(_TMP, f"cache-job-{mode}.json")
+        with open(job_path, "w") as f:
+            json.dump(job, f)
+        sys.argv = ["standalone.py", job_path]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _aio.run(S.main())
+        return json.loads(out.getvalue().strip().splitlines()[-1])
+
+    try:
+        preview = run_job("preview")
+        assert preview["ok"] and preview["cached"] is False, preview
+        assert preview["cached_bytes"] == len(data)
+        assert len(downloads) == 1 and len(starts) == 1
+        key = preview["cache_key"]
+        assert key == S.archive_cache_key(
+            [{"chat_id": 1, "message_id": 2, "name": "a.zip",
+              "size": len(data)}])
+        # Second preview hits the cache: no download, no Telegram
+        # session at all.
+        preview2 = run_job("preview")
+        assert preview2["ok"] and preview2["cached"] is True
+        assert preview2["cache_key"] == key
+        assert len(downloads) == 1 and len(starts) == 1
+        # Extract with the key: still one download total, progress
+        # downloading done=total instantly, cache deleted on success.
+        reports.clear()
+        extract = run_job("extract", cache_key=key)
+        assert extract["ok"] and extract["sent"] == 1, extract
+        assert extract["cached"] is True
+        assert extract["cached_bytes"] == len(data)
+        assert len(downloads) == 1 and len(sends) == 1
+        assert ("downloading", len(data), len(data)) in reports
+        assert ("downloading", 0, len(data)) not in reports
+        assert not os.path.exists(os.path.join(root, key))
+        # Same key again: entry gone -> normal download (miss path).
+        extract2 = run_job("extract", cache_key=key)
+        assert extract2["ok"] and extract2["cached"] is False
+        assert len(downloads) == 2 and len(sends) == 2
+    finally:
+        S.Reporter = saved_reporter
+        sys.argv = saved_argv
+        if saved_telethon is None:
+            sys.modules.pop("telethon", None)
+        else:
+            sys.modules["telethon"] = saved_telethon
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_")]

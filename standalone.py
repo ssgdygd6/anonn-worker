@@ -9,14 +9,26 @@ Job fields: parts[{chat_id,message_id,name,size?}], chat_id,
 mode=preview|extract, selected?, password?, limits_exempt?
 (owner/admin: skips count/depth/ratio caps, never disk caps),
 max_extracted_bytes?, size_bytes? (total archive size hint),
-job_id? (dedupe is enforced by main.py before spawning us).
+job_id? (dedupe is enforced by main.py before spawning us),
+cache_key? (extract: reuse the preview download on this worker).
+
+Archive cache: a successful preview keeps its downloaded parts in
+WORK_DIR/archive-cache (ARCHIVE_CACHE_DIR overrides; beside this
+file when WORK_DIR is unset) for ARCHIVE_CACHE_TTL_SECONDS
+(default 2100 = 35 min), capped at ARCHIVE_CACHE_MAX_MB total
+(default 4096, oldest evicted). The key is sha256 of the parts
+identity (chat_id, message_id, name, size) — never the password,
+which is also never in cache meta/logs. Preview results carry
+cache_key + cached_bytes; an extract whose cache_key matches the
+computed key reuses the files in place (result cached=true) and
+deletes the entry on success. Miss/expired/corrupt = download.
 
 Password archives ARE supported here: the bot sends `password` only
 to the selected worker over the authenticated channel; it is passed
 to 7z via a pty prompt (never argv/logs), scrubbed from all output,
 and cleared after the job. Job folder is always cleaned up.
 """
-import asyncio, json, os, shutil, subprocess, sys, tempfile, threading, time
+import asyncio, hashlib, json, os, shutil, subprocess, sys, tempfile, threading, time
 
 # ==== Anonn worker safety core =====================================
 # KEEP IN SYNC: anonn-worker-deploy/main.py, anonn-worker-deploy/
@@ -767,6 +779,434 @@ def split_output(path, part_size=UPLOAD_LIMIT, cancel_check=None):
     return parts
 
 
+# ==== archive cache (preview download reused by extract) ==========
+# Outside the safety core: only standalone.py needs this (main.py /
+# worker.py spawn it). WORK_DIR global (when the env is set) makes
+# the safety core's quota accounting count cache bytes as usage.
+WORK_DIR = os.environ.get("WORK_DIR") or None
+
+
+def _cache_ttl_seconds():
+    return max(0, _safety_env("ARCHIVE_CACHE_TTL_SECONDS", "2100", int))
+
+
+def _cache_max_bytes():
+    return max(0, _safety_env("ARCHIVE_CACHE_MAX_MB", "4096", int)) \
+        * 1024 * 1024
+
+
+def archive_cache_dir(cache_dir=None):
+    """ARCHIVE_CACHE_DIR, else WORK_DIR/archive-cache, else beside
+    this file. The cache must survive between the preview and
+    extract processes, so never inside a per-job tmp dir."""
+    if cache_dir:
+        return os.path.abspath(cache_dir)
+    env = os.environ.get("ARCHIVE_CACHE_DIR")
+    if env:
+        return os.path.abspath(env)
+    work = os.environ.get("WORK_DIR")
+    if work:
+        return os.path.join(os.path.abspath(work), "archive-cache")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "archive-cache")
+
+
+def archive_cache_key(parts):
+    """sha256 of the parts identity only: (chat_id, message_id,
+    basename, size) per part, order-insensitive. The archive
+    password is never an input, so it cannot leak via the key."""
+    identity = sorted(
+        [int(p.get("chat_id") or 0), int(p.get("message_id") or 0),
+         os.path.basename(str(p.get("name") or "")),
+         int(p.get("size") or 0)]
+        for p in parts or [] if isinstance(p, dict))
+    if not identity:
+        return None
+    raw = json.dumps(identity, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _valid_cache_key(key):
+    return isinstance(key, str) and len(key) == 64 and all(
+        c in "0123456789abcdef" for c in key)
+
+
+def _cache_lock_acquire(key, root, timeout=0.0):
+    """Per-key flock (handle) or None if still busy after timeout.
+    Lock files are never deleted: unlinking one while a process
+    holds/opens it would split the lock across two inodes."""
+    import fcntl
+    try:
+        locks = os.path.join(root, ".locks")
+        os.makedirs(locks, mode=0o700, exist_ok=True)
+        handle = open(os.path.join(locks, key + ".lock"), "a+")
+    except OSError:
+        return None
+    deadline = time.time() + max(0.0, timeout)
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except OSError:
+            if time.time() >= deadline:
+                handle.close()
+                return None
+            time.sleep(0.05)
+
+
+def _cache_release(hit):
+    handle = (hit or {}).get("lock") if isinstance(hit, dict) else hit
+    if handle is not None:
+        try:
+            handle.close()  # closing releases the flock
+        except Exception:
+            pass
+    if isinstance(hit, dict):
+        hit["lock"] = None
+
+
+def _read_cache_meta(entry_dir):
+    try:
+        with open(os.path.join(entry_dir, "meta.json"),
+                  encoding="utf-8") as f:
+            meta = json.load(f)
+        return meta if isinstance(meta, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _remove_cache_entry(entry_dir):
+    """Remove one entry; a symlinked entry is unlinked, never
+    followed into a tree delete."""
+    try:
+        if os.path.islink(entry_dir) or not os.path.isdir(entry_dir):
+            os.unlink(entry_dir)
+        else:
+            shutil.rmtree(entry_dir, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def _cache_entries(root):
+    """[{key, dir, meta, created, total}] for key-shaped dirs.
+    Staging dirs (key.tmp-...) are reported with meta=None so the
+    sweep can age them out; they are never lookup hits."""
+    out = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(root, name)
+        if _valid_cache_key(name):
+            meta = _read_cache_meta(path) \
+                if os.path.isdir(path) and not os.path.islink(path) \
+                else None
+            total = 0
+            if meta:
+                try:
+                    total = int(meta.get("total_bytes") or 0)
+                except (TypeError, ValueError):
+                    total = 0
+            out.append({"key": name, "dir": path, "meta": meta,
+                        "created": float((meta or {}).get("created")
+                                         or 0),
+                        "total": total})
+        elif ".tmp-" in name and _valid_cache_key(name.split(".tmp-")[0]):
+            out.append({"key": name.split(".tmp-")[0], "dir": path,
+                        "meta": None, "created": 0, "total": 0,
+                        "staging": True})
+    return out
+
+
+def archive_cache_sweep(cache_dir=None, now=None, max_bytes=None):
+    """Expiry + cap enforcement, run at every job start: expired,
+    meta-less/corrupt-old and staging leftovers go; if the cache
+    still exceeds the cap the oldest entries are evicted. Entries
+    locked by a running job are always skipped (in use in place).
+    Returns bytes freed (meta totals). Never raises."""
+    root = archive_cache_dir(cache_dir)
+    now = time.time() if now is None else now
+    cap = _cache_max_bytes() if max_bytes is None else max_bytes
+    freed = 0
+    try:
+        entries = _cache_entries(root)
+    except Exception:
+        return 0
+    keep = []
+    for e in entries:
+        meta = e["meta"]
+        expired = False
+        if e.get("staging") or not meta:
+            # No meta = crashed store / corrupt. Age by mtime so a
+            # just-renamed entry is never swept mid-flight.
+            try:
+                expired = now - os.path.getmtime(e["dir"]) \
+                    > max(60, _cache_ttl_seconds())
+            except OSError:
+                expired = True
+        else:
+            try:
+                expired = now >= float(meta.get("expires_at") or 0)
+            except (TypeError, ValueError):
+                expired = True
+        if not expired:
+            keep.append(e)
+            continue
+        handle = _cache_lock_acquire(e["key"], root, timeout=0)
+        if handle is None:
+            keep.append(e)  # in use; next sweep gets it
+            continue
+        try:
+            _remove_cache_entry(e["dir"])
+            freed += e["total"]
+        finally:
+            handle.close()
+    # Cap: evict oldest first (locked entries keep their bytes).
+    total = sum(e["total"] for e in keep if not e.get("staging"))
+    for e in sorted((e for e in keep if not e.get("staging")),
+                    key=lambda x: x["created"]):
+        if total <= cap:
+            break
+        handle = _cache_lock_acquire(e["key"], root, timeout=0)
+        if handle is None:
+            continue
+        try:
+            _remove_cache_entry(e["dir"])
+            total -= e["total"]
+            freed += e["total"]
+        finally:
+            handle.close()
+    return freed
+
+
+def archive_cache_store(parts, paths, cache_dir=None, now=None,
+                        ttl=None, max_bytes=None, reserve_bytes=None,
+                        lock_timeout=2.0):
+    """Keep a successful preview's downloaded parts for the extract.
+    Hardlinks when possible (no extra disk), else copies. Returns
+    {"cache_key", "cached_bytes"} or None when not cached (over
+    cap, disk reserve threatened, lock busy, any OS error) — the
+    preview itself must never fail because caching did."""
+    key = archive_cache_key(parts)
+    if not key or not paths or len(paths) != len(parts or []):
+        return None
+    names = [os.path.basename(str(p.get("name") or ""))
+             or os.path.basename(path)
+             for p, path in zip(parts, paths)]
+    if len(set(names)) != len(names) or not all(names):
+        return None  # duplicate basenames: naming would collide
+    try:
+        sizes = [os.path.getsize(p) for p in paths]
+    except OSError:
+        return None
+    total = sum(sizes)
+    cap = _cache_max_bytes() if max_bytes is None else max_bytes
+    if cap <= 0 or total > cap:
+        return None
+    root = archive_cache_dir(cache_dir)
+    now = time.time() if now is None else now
+    ttl = _cache_ttl_seconds() if ttl is None else ttl
+    if ttl <= 0:
+        return None
+    try:
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        # Disk gate: retaining the archive must leave the reserve.
+        # Same filesystem = hardlink, free space unchanged; a copy
+        # must additionally fit the archive bytes themselves.
+        reserve = DISK_RESERVE_BYTES if reserve_bytes is None \
+            else reserve_bytes
+        same_fs = os.stat(root).st_dev == os.stat(paths[0]).st_dev
+        free = disk_free_bytes(root)
+        if free < reserve or (not same_fs and free - total < reserve):
+            return None
+    except OSError:
+        return None
+    archive_cache_sweep(root, now=now, max_bytes=cap)
+    handle = _cache_lock_acquire(key, root, timeout=lock_timeout)
+    if handle is None:
+        return None  # same archive in use; skip, never stall preview
+    staging = None
+    try:
+        # Evict oldest others until this entry fits the cap; if
+        # locked entries make that impossible, do not cache.
+        others = [e for e in _cache_entries(root)
+                  if e["key"] != key and not e.get("staging")
+                  and e["meta"]]
+        used = sum(e["total"] for e in others)
+        for e in sorted(others, key=lambda x: x["created"]):
+            if used + total <= cap:
+                break
+            evict = _cache_lock_acquire(e["key"], root, timeout=0)
+            if evict is None:
+                continue
+            try:
+                _remove_cache_entry(e["dir"])
+                used -= e["total"]
+            finally:
+                evict.close()
+        if used + total > cap:
+            return None
+        staging = os.path.join(
+            root, f"{key}.tmp-{os.getpid()}-{threading.get_ident()}")
+        _remove_cache_entry(staging)
+        os.makedirs(staging, mode=0o700)
+        for src, name in zip(paths, names):
+            dest = os.path.join(staging, name)
+            try:
+                os.link(src, dest)
+            except OSError:
+                shutil.copyfile(src, dest)
+            os.chmod(dest, 0o400)  # read-only: extract uses in place
+        meta = {"key": key, "created": now, "ttl": ttl,
+                "expires_at": now + ttl, "total_bytes": total,
+                "parts": [{"name": n, "size": s}
+                          for n, s in zip(names, sizes)]}
+        with open(os.path.join(staging, "meta.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(meta, f)
+        os.chmod(os.path.join(staging, "meta.json"), 0o600)
+        entry = os.path.join(root, key)
+        trash = staging + "-old"
+        _remove_cache_entry(trash)
+        if os.path.lexists(entry):
+            os.rename(entry, trash)
+        try:
+            os.rename(staging, entry)
+            staging = None
+        except OSError:
+            if os.path.lexists(trash) and not os.path.lexists(entry):
+                os.rename(trash, entry)  # restore previous entry
+            raise
+        _remove_cache_entry(trash)
+        return {"cache_key": key, "cached_bytes": total}
+    except OSError:
+        return None
+    finally:
+        if staging:
+            _remove_cache_entry(staging)
+        handle.close()
+
+
+def archive_cache_lookup(parts, expected_key=None, require_key=False,
+                         cache_dir=None, now=None, lock_timeout=2.0):
+    """Validated cache hit or None (miss: download normally). A hit
+    holds the per-key lock until archive_cache_release/delete, so
+    eviction/store can never pull files from under a running
+    extract that reads them in place. Expired/corrupt/size-mismatch
+    entries are deleted and reported as a miss."""
+    key = archive_cache_key(parts)
+    if not key:
+        return None
+    if require_key and expected_key != key:
+        return None
+    if expected_key is not None and expected_key != key:
+        return None
+    root = archive_cache_dir(cache_dir)
+    entry = os.path.join(root, key)
+    if not os.path.isdir(entry) or os.path.islink(entry):
+        return None
+    handle = _cache_lock_acquire(key, root, timeout=lock_timeout)
+    if handle is None:
+        return None  # in use by another job: download in parallel
+    now = time.time() if now is None else now
+    try:
+        meta = _read_cache_meta(entry)
+        names = [os.path.basename(str(p.get("name") or ""))
+                 or f"part{i}.zip"
+                 for i, p in enumerate(parts or [])]
+        ok = bool(meta) and meta.get("key") == key
+        if ok:
+            try:
+                ok = now < float(meta.get("expires_at") or 0)
+            except (TypeError, ValueError):
+                ok = False
+        meta_parts = (meta or {}).get("parts") or []
+        if ok:
+            ok = [m.get("name") for m in meta_parts
+                  if isinstance(m, dict)] == names \
+                and len(meta_parts) == len(names)
+        paths, total = [], 0
+        if ok:
+            for m, part in zip(meta_parts, parts):
+                path = os.path.join(entry, m["name"])
+                try:
+                    size = int(m.get("size") or 0)
+                    hinted = int(part.get("size") or 0)
+                except (TypeError, ValueError):
+                    ok = False
+                    break
+                if os.path.islink(path) or not os.path.isfile(path) \
+                        or os.path.getsize(path) != size \
+                        or (hinted and hinted != size):
+                    ok = False
+                    break
+                paths.append(path)
+                total += size
+        if ok:
+            try:
+                ok = int(meta.get("total_bytes") or 0) == total
+            except (TypeError, ValueError):
+                ok = False
+        if not ok:
+            _remove_cache_entry(entry)  # expired/corrupt: clean miss
+            handle.close()
+            return None
+        return {"cache_key": key, "cached_bytes": total,
+                "paths": paths, "lock": handle, "dir": entry,
+                "root": root, "meta": meta}
+    except OSError:
+        handle.close()
+        return None
+
+
+def archive_cache_refresh(hit, now=None, ttl=None):
+    """Preview hit: slide the expiry so the following extract still
+    finds the entry. Best effort; the hit stays valid either way."""
+    if not hit:
+        return False
+    now = time.time() if now is None else now
+    ttl = _cache_ttl_seconds() if ttl is None else ttl
+    meta = dict(hit.get("meta") or {})
+    meta.update(created=now, ttl=ttl, expires_at=now + ttl)
+    tmp = os.path.join(hit["dir"], "meta.json.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, os.path.join(hit["dir"], "meta.json"))
+        hit["meta"] = meta
+        return True
+    except OSError:
+        return False
+
+
+def archive_cache_delete(hit_or_key, cache_dir=None):
+    """Delete after a successful extract. With a hit dict the held
+    lock is used and released; with a bare key, try-lock only (an
+    in-use entry is left for its owner/sweep)."""
+    if isinstance(hit_or_key, dict):
+        hit = hit_or_key
+        try:
+            _remove_cache_entry(hit["dir"])
+        finally:
+            _cache_release(hit)
+        return True
+    key = hit_or_key
+    if not _valid_cache_key(key):
+        return False
+    root = archive_cache_dir(cache_dir)
+    handle = _cache_lock_acquire(key, root, timeout=0)
+    if handle is None:
+        return False
+    try:
+        _remove_cache_entry(os.path.join(root, key))
+        return True
+    finally:
+        handle.close()
+# ==== end archive cache ============================================
+
+
 async def main():
     job_path = sys.argv[1]
     with open(job_path, encoding="utf-8") as f:
@@ -786,25 +1226,53 @@ async def main():
     session_lock = None
     report = Reporter(job.get("progress_file"))
     stop_sampler = threading.Event()
+    cache_hit = None
     try:
-        from telethon import TelegramClient
-        token = os.environ["TELEGRAM_BOT_TOKEN"]
-        api_id = int(os.environ["TELEGRAM_API_ID"])
-        api_hash = os.environ["TELEGRAM_API_HASH"]
-        # Persistent session file (fresh login per job => FloodWait).
-        sess = os.environ.get("TELEGRAM_SESSION_FILE") or os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "bot.session")
-        sess, session_lock = claim_session(sess)
-        client = TelegramClient(sess, api_id, api_hash)
-        await client.start(bot_token=token)
-        # Disk gate BEFORE downloading: archive must fit + reserve.
+        # Expiry/cap sweep every run (locked = in use, skipped),
+        # then reuse the preview download when this worker has it:
+        # preview may hit its own computed key; extract only when
+        # the bot's cache_key matches the computed key.
+        try:
+            archive_cache_sweep()
+        except Exception:
+            pass  # cache is an optimisation, never a job failure
+        is_preview = job.get("mode") == "preview"
+        cache_hit = archive_cache_lookup(
+            job.get("parts") or [],
+            expected_key=None if is_preview else job.get("cache_key"),
+            require_key=not is_preview)
         hinted = int(job.get("size_bytes") or 0) or sum(
             int(p.get("size") or 0) for p in job.get("parts") or [])
-        ensure_disk(hinted, tmp)
-        parts = []
+        if cache_hit:
+            parts = list(cache_hit["paths"])
+            # Downloading instantly complete (single report: the
+            # Reporter throttles same-phase repeats under 1s).
+            report("downloading", cache_hit["cached_bytes"],
+                   cache_hit["cached_bytes"])
+        else:
+            parts = []
+        if not (is_preview and cache_hit):
+            # Preview hit needs no Telegram session at all.
+            from telethon import TelegramClient
+            token = os.environ["TELEGRAM_BOT_TOKEN"]
+            api_id = int(os.environ["TELEGRAM_API_ID"])
+            api_hash = os.environ["TELEGRAM_API_HASH"]
+            # Persistent session file (fresh login => FloodWait).
+            sess = os.environ.get("TELEGRAM_SESSION_FILE") or \
+                os.path.join(os.path.dirname(
+                    os.path.abspath(__file__)), "bot.session")
+            sess, session_lock = claim_session(sess)
+            client = TelegramClient(sess, api_id, api_hash)
+            await client.start(bot_token=token)
+        if not cache_hit:
+            # Disk gate BEFORE downloading: archive + reserve. A
+            # cache hit already occupies its bytes on this disk,
+            # so gating on them again would double-count.
+            ensure_disk(hinted, tmp)
         got = 0
-        report("downloading", 0, hinted)
-        for i, p in enumerate(job["parts"]):
+        if not cache_hit:
+            report("downloading", 0, hinted)
+        for i, p in enumerate(job["parts"] if not cache_hit else []):
             report.check()
             msg = await client.get_messages(p["chat_id"],
                                             ids=p["message_id"])
@@ -835,9 +1303,24 @@ async def main():
         info = validate_entries(entries, archive_bytes, limits_exempt,
                                 max_extracted)
         encrypted = any(e.get("encrypted") for e in entries)
-        if job.get("mode") == "preview":
-            print(json.dumps({"ok": True, "entries": entries,
-                              "encrypted": encrypted, **info}))
+        if is_preview:
+            # Download+list succeeded: keep the parts for extract.
+            # A hit just slides its expiry; a miss stores (best
+            # effort — no cache_key in the result when not cached,
+            # e.g. over cap, and the bot routes extract normally).
+            if cache_hit:
+                archive_cache_refresh(cache_hit)
+                stored = {"cache_key": cache_hit["cache_key"],
+                          "cached_bytes": cache_hit["cached_bytes"]}
+            else:
+                stored = archive_cache_store(job["parts"], parts) or {}
+            print(json.dumps({
+                "ok": True, "entries": entries,
+                "encrypted": encrypted,
+                "cached": bool(cache_hit),
+                "cache_key": stored.get("cache_key"),
+                "cached_bytes": int(stored.get("cached_bytes") or 0),
+                **info}))
             return
         if encrypted and not password:
             raise JobError("password_required")
@@ -905,9 +1388,19 @@ async def main():
                     os.unlink(piece)  # free disk before next split
                 except OSError:
                     pass
+        # Job fully succeeded: the cached archive is done. On any
+        # failure/cancel above it is retained for a retry here.
+        cached = bool(cache_hit)
+        cache_key = cache_hit["cache_key"] if cache_hit else None
+        cached_bytes = cache_hit["cached_bytes"] if cache_hit else 0
+        if cache_hit:
+            archive_cache_delete(cache_hit)
+            cache_hit = None
         print(json.dumps({"ok": True, "sent": sent,
                           "file_count": files_total,
-                          "split_files": split_files, **info}))
+                          "split_files": split_files,
+                          "cached": cached, "cache_key": cache_key,
+                          "cached_bytes": cached_bytes, **info}))
     except Cancelled:
         print(json.dumps({"ok": False, "category": "cancelled",
                           "cause": "user", "sent": sent,
@@ -943,6 +1436,8 @@ async def main():
     finally:
         password = None
         stop_sampler.set()
+        if cache_hit is not None:
+            _cache_release(cache_hit)  # entry retained on failure
         shutil.rmtree(tmp, ignore_errors=True)
         if client is not None:
             try:
