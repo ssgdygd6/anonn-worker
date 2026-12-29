@@ -274,6 +274,9 @@ def test_http_standalone_dedupe_cap_auth():
         # telethon missing here / no parts: structured failure, cached
         d1 = json.loads(raw1)
         assert "category" in d1, d1
+        # regression: missing `import tempfile` made every standalone
+        # job die NameError before spawning (Modal 500s 2026-12-29)
+        assert d1.get("error_type") != "NameError", d1
         # clean failure releases the claim: retry re-runs (nothing
         # was delivered), it does NOT return a cached duplicate
         code2, raw2, _ = _post(base + "/standalone-extract", body, auth)
