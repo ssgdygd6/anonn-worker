@@ -490,6 +490,23 @@ def extract_archive(seven, src, dest, password=None, selected=None,
 # ==== end safety core ==============================================
 
 
+def claim_session(base):
+    """Own session file per concurrent job: two processes sharing one
+    SQLite session fail with "database is locked". Files persist, so
+    each slot logs in only once. Returns (path, lock_handle)."""
+    import fcntl
+    root = base[:-len(".session")] if base.endswith(".session") else base
+    for slot in range(1, 17):
+        handle = open(f"{root}-s{slot}.lock", "w")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            continue
+        return f"{root}-s{slot}.session", handle
+    raise JobError("server_busy")
+
+
 async def main():
     job_path = sys.argv[1]
     with open(job_path, encoding="utf-8") as f:
@@ -505,6 +522,7 @@ async def main():
     sent = 0
     tmp = tempfile.mkdtemp(prefix="anonn-standalone-")
     client = None
+    session_lock = None
     try:
         from telethon import TelegramClient
         token = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -513,6 +531,7 @@ async def main():
         # Persistent session file (fresh login per job => FloodWait).
         sess = os.environ.get("TELEGRAM_SESSION_FILE") or os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "bot.session")
+        sess, session_lock = claim_session(sess)
         client = TelegramClient(sess, api_id, api_hash)
         await client.start(bot_token=token)
         # Disk gate BEFORE downloading: archive must fit + reserve.
@@ -591,6 +610,8 @@ async def main():
                 await client.disconnect()
             except Exception:
                 pass
+        if session_lock is not None:
+            session_lock.close()
 
 
 if __name__ == "__main__":
