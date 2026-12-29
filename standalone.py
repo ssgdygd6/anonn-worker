@@ -102,6 +102,9 @@ def error_dict(exc, password=None):
         d = JobError("timeout").as_dict()
         d["error_type"] = _error_type(exc)
         return d
+    # Telegram upload/RPC errors (FilePartsInvalidError, server
+    # closed connection, ...) are server failures: refundable,
+    # retryable elsewhere, NEVER bad_archive/corrupt.
     d = JobError("server_failure").as_dict()
     d["error_type"] = _error_type(exc)
     return d
@@ -901,6 +904,53 @@ class Reporter:
                 pass  # progress is cosmetic
 
 
+def _is_upload_rpc_error(exc):
+    name = type(exc).__name__.lower() if exc is not None else ""
+    text = str(exc or "").lower()
+    return any(k in name or k in text for k in (
+        "fileparts", "filepart", "rpc", "upload",
+        "server closed", "connection closed", "closed connection"))
+
+
+async def send_piece_resilient(client, chat_id, piece,
+                               progress_callback=None):
+    """Send ONE piece; on any upload error retry it ONCE fresh and
+    sequential with smaller 256 KB parts. True = sent, False =
+    failed after retry (caller records it and CONTINUES with the
+    remaining files — one bad piece never kills the whole job).
+    Cancel always propagates."""
+    try:
+        await client.send_file(
+            chat_id, piece, force_document=True,
+            progress_callback=progress_callback)
+        return True
+    except Cancelled:
+        raise
+    except Exception as first:  # noqa: BLE001 - per-file resilience
+        print(f"Upload {os.path.basename(piece)} failed "
+              f"({type(first).__name__}); retrying once fresh "
+              f"sequential 256KB", flush=True)
+    try:
+        if hasattr(client, "upload_file"):
+            handle = await client.upload_file(
+                piece, part_size_kb=256,
+                progress_callback=progress_callback)
+            await client.send_file(chat_id, handle,
+                                   force_document=True)
+        else:
+            await client.send_file(
+                chat_id, piece, force_document=True,
+                progress_callback=progress_callback)
+        return True
+    except Cancelled:
+        raise
+    except Exception as second:  # noqa: BLE001
+        print(f"Upload {os.path.basename(piece)} failed after "
+              f"retry ({type(second).__name__}); continuing with "
+              f"remaining files", flush=True)
+        return False
+
+
 def split_output(path, part_size=UPLOAD_LIMIT, cancel_check=None):
     """Split an oversized output into .001/.002 parts, freeing disk as
     little as possible: original is removed once all parts exist.
@@ -1373,6 +1423,8 @@ async def main():
     max_extracted = int(job.get("max_extracted_bytes") or 0)
     sent = 0
     split_files = []
+    failed_files = []
+    skipped_empty = []
     tmp = tempfile.mkdtemp(prefix="anonn-standalone-")
     client = None
     session_lock = None
@@ -1414,7 +1466,10 @@ async def main():
                 os.path.join(os.path.dirname(
                     os.path.abspath(__file__)), "bot.session")
             sess, session_lock = claim_session(sess)
-            client = TelegramClient(sess, api_id, api_hash)
+            client = TelegramClient(
+                sess, api_id, api_hash,
+                connection_retries=5, request_retries=5,
+                flood_sleep_threshold=60, auto_reconnect=True)
             await client.start(bot_token=token)
         if not cache_hit:
             # Disk gate BEFORE downloading: archive + reserve. A
@@ -1491,14 +1546,18 @@ async def main():
             need = info["total_extracted_bytes"]
         ensure_disk(need, tmp)
         dest = os.path.join(tmp, "out")
-        report("extracting", 0, need)
+        _files_expected = len(selected) if selected else \
+            int(info.get("file_count") or 0)
+        report("extracting", 0, need, 0, _files_expected)
 
         def sample():
             while not stop_sampler.wait(1):
                 if report.cancelled():
                     return  # main thread kills 7z itself, instantly
                 try:
-                    report("extracting", _tree_usage(dest)[1], need)
+                    _count, _bytes = _tree_usage(dest)
+                    report("extracting", _bytes, need, _count,
+                           _files_expected)
                 except Cancelled:
                     return
         sampler = threading.Thread(target=sample, daemon=True)
@@ -1529,7 +1588,8 @@ async def main():
         # deletes the original before its parts are uploaded.
         total_up = sum(os.path.getsize(p) for p in outputs)
         files_total = sum(
-            -(-os.path.getsize(p) // UPLOAD_LIMIT) for p in outputs)
+            -(-os.path.getsize(p) // UPLOAD_LIMIT)
+            for p in outputs if os.path.getsize(p) > 0)
         done_up = 0
         for path in outputs:
             pieces = split_output(path,
@@ -1541,19 +1601,49 @@ async def main():
             for piece in pieces:
                 report.check()
                 size = os.path.getsize(piece)
+                if size <= 0:
+                    # Telegram cannot send empty files (likely
+                    # FilePartsInvalid trigger): skip + name it,
+                    # never fail the whole job.
+                    name = os.path.basename(piece)
+                    if name not in skipped_empty:
+                        skipped_empty.append(name)
+                    print(f"Upload skipped empty file {name}",
+                          flush=True)
+                    try:
+                        os.unlink(piece)
+                    except OSError:
+                        pass
+                    continue
                 report("uploading", done_up, total_up, sent,
                        files_total)
-                await client.send_file(
-                    job["chat_id"], piece, force_document=True,
-                    progress_callback=lambda done, total, base=done_up:
+                _base = done_up
+                ok_piece = await send_piece_resilient(
+                    client, job["chat_id"], piece,
+                    progress_callback=lambda done, total, base=_base:
                     report("uploading", base + done, total_up, sent,
                            files_total))
-                done_up += size
-                sent += 1
+                if ok_piece:
+                    done_up += size
+                    sent += 1
+                else:
+                    name = os.path.basename(piece)
+                    if name not in failed_files:
+                        failed_files.append(name)
+                    # done_up NOT advanced: those bytes were not
+                    # uploaded; progress stays honest.
                 try:
                     os.unlink(piece)  # free disk before next split
                 except OSError:
                     pass
+        if failed_files and not sent:
+            # Nothing delivered: server/upload failure, refundable,
+            # bot retries elsewhere. Never bad_archive/corrupt.
+            raise JobError(
+                "server_failure",
+                "Upload failed on server (Telegram upload/RPC "
+                f"error) for {len(failed_files)} file(s); "
+                "no file was sent.")
         # Job fully succeeded: the cached archive is done. On any
         # failure/cancel above it is retained for a retry here.
         cached = bool(cache_hit)
@@ -1565,12 +1655,17 @@ async def main():
         print(json.dumps({"ok": True, "sent": sent,
                           "file_count": files_total,
                           "split_files": split_files,
+                          "failed_files": failed_files,
+                          "skipped_empty": skipped_empty,
+                          "partial": bool(failed_files),
                           "cached": cached, "cache_key": cache_key,
                           "cached_bytes": cached_bytes, **info}))
     except Cancelled:
         print(json.dumps({"ok": False, "category": "cancelled",
                           "cause": "user", "sent": sent,
                           "split_files": split_files,
+                          "failed_files": failed_files,
+                          "skipped_empty": skipped_empty,
                           "partial": bool(sent)}))
         sys.exit(1)
     except JobError as e:
@@ -1581,22 +1676,30 @@ async def main():
             print(json.dumps({"ok": False, "category": "cancelled",
                               "cause": "user", "sent": sent,
                               "split_files": split_files,
+                              "failed_files": failed_files,
+                              "skipped_empty": skipped_empty,
                               "partial": bool(sent)}))
             sys.exit(1)
         d = e.as_dict()
         d["error_type"] = _error_type(e)
         if split_files:
             d["split_files"] = split_files
+        d["failed_files"] = failed_files
+        d["skipped_empty"] = skipped_empty
+        d["sent"] = sent
         if sent:
-            d.update(sent=sent, partial=True)
+            d.update(partial=True)
         print(json.dumps(d))
         sys.exit(1)
     except Exception as e:  # noqa: BLE001 - structured for the bot
         d = error_dict(e, password)
         if split_files:
             d["split_files"] = split_files
+        d["failed_files"] = failed_files
+        d["skipped_empty"] = skipped_empty
+        d["sent"] = sent
         if sent:
-            d.update(sent=sent, partial=True)
+            d.update(partial=True)
         print(json.dumps(d))
         sys.exit(1)
     finally:

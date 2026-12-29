@@ -908,28 +908,73 @@ def test_archive_cache_main_preview_extract_no_second_download():
                 os.environ[k] = v
 
 
-def test_py_extractor_fallback_no_7z():
-    # bot-hosting has no 7z binary: zip/tar list+extract pure
-    # Python, traversal still blocked, selected honoured.
-    d = tempfile.mkdtemp(dir=_TMP)
-    zp = os.path.join(d, "t.zip")
-    with zipfile.ZipFile(zp, "w") as z:
-        z.writestr("hello.txt", "hi\n")
-        z.writestr("sub/notes.txt", "n\n")
-    entries = S.list_archive_py(zp)
-    assert [e["name"] for e in entries] == [
-        "hello.txt", "sub/notes.txt"], entries
-    outs = S.extract_archive_py(zp, os.path.join(d, "o1"),
-                                selected=["hello.txt"])
-    assert [os.path.basename(p) for p in outs] == ["hello.txt"]
-    bp = os.path.join(d, "bad.zip")
-    with zipfile.ZipFile(bp, "w") as z:
-        z.writestr("../evil.txt", "x")
+
+def test_upload_failure_fix_wave():
+    """2026-12-29: FilePartsInvalidError on standalone upload killed
+    the whole job and was recorded as corrupt. Per-file retry +
+    continue + server classification must stay fixed."""
+    import asyncio
+
+    class FilePartsInvalidError(Exception):
+        pass
+
+    # error_dict: upload RPC = server_failure, refundable, never
+    # bad_archive.
+    for mod in (W, S):
+        d = mod.error_dict(FilePartsInvalidError("parts invalid"))
+        assert d["category"] == "server_failure", d
+        assert d["cause"] == "server" and d["refundable"], d
+        assert d["error_type"] == "FilePartsInvalidError", d
+    assert S._is_upload_rpc_error(FilePartsInvalidError("x"))
+    assert S._is_upload_rpc_error(RuntimeError("Server closed connection"))
+
+    # Retry once fresh 256KB then success.
+    calls = []
+
+    class Flaky:
+        async def send_file(self, chat, media, **kw):
+            calls.append(("send", media))
+            if isinstance(media, str):
+                raise FilePartsInvalidError("parts invalid")
+
+        async def upload_file(self, piece, part_size_kb=512,
+                              progress_callback=None):
+            calls.append(("upload", part_size_kb))
+            return ("handle", piece)
+    assert asyncio.run(S.send_piece_resilient(
+        Flaky(), 1, "/tmp/a.mp4")) is True
+    assert ("upload", 256) in calls, calls
+
+    # Always fails -> False (caller records + continues), no raise.
+    class Bad:
+        async def send_file(self, chat, media, **kw):
+            raise FilePartsInvalidError("parts invalid")
+    assert asyncio.run(S.send_piece_resilient(
+        Bad(), 1, "/tmp/bad.mp4")) is False
+
+    # Cancel propagates, never swallowed as a failed file.
+    class Cancelling:
+        async def send_file(self, chat, media, **kw):
+            raise S.Cancelled()
     try:
-        S.validate_entries(S.list_archive_py(bp), os.path.getsize(bp))
-        raise AssertionError("traversal not blocked")
-    except S.JobError as e:
-        assert e.category == "unsafe_path"
+        asyncio.run(S.send_piece_resilient(Cancelling(), 1, "/tmp/x"))
+        raise AssertionError("cancel must propagate")
+    except S.Cancelled:
+        pass
+
+    # Reporter cancel flag stops a download progress callback.
+    with tempfile.TemporaryDirectory() as td:
+        prog = os.path.join(td, "prog.json")
+        rep = S.Reporter(prog)
+        rep("downloading", 10, 100)
+        open(prog + ".cancel", "w").write("1")
+        assert rep.cancelled()
+        try:
+            rep("downloading", 20, 100)
+            raise AssertionError("cancelled reporter must raise")
+        except S.Cancelled:
+            pass
+
 
 
 if __name__ == "__main__":

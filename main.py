@@ -372,6 +372,9 @@ def error_dict(exc, password=None):
         d = JobError("timeout").as_dict()
         d["error_type"] = _error_type(exc)
         return d
+    # Telegram upload/RPC errors (FilePartsInvalidError, server
+    # closed connection, ...) are server failures: refundable,
+    # retryable elsewhere, NEVER bad_archive/corrupt.
     d = JobError("server_failure").as_dict()
     d["error_type"] = _error_type(exc)
     return d
