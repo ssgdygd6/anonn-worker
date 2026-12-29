@@ -252,11 +252,11 @@ def system_metrics():
             if out.returncode==0 and out.stdout.strip(): m["gpu_pct"]=float(out.stdout.splitlines()[0])
         except Exception: pass
     # --- Disk ---
-    try:
-        u=shutil.disk_usage("/")
-        m["disk_free_gb"]=round(u.free/1e9,1);m["disk_total_gb"]=round(u.total/1e9,1)
-    except Exception: pass
     cap_disk=_env_num("DISK_TOTAL_GB","0",float)
+    if not cap_disk:
+        # No quota configured: host fs numbers are not ours to
+        # claim. Report unknown; Manager clamps to configured.
+        m["disk_free_gb"]=None;m["disk_total_gb"]=None
     if cap_disk:
         m["disk_total_gb"]=cap_disk
         # Free within our quota = cap - what our own work dirs use.
