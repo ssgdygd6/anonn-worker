@@ -1037,7 +1037,7 @@ def _tg_range_chunks(meta, start, length):
     api_hash = os.environ.get("TELEGRAM_API_HASH") or ""
     if not (token and api_id and api_hash):
         raise RuntimeError("telegram env missing")
-    q = _q.Queue(maxsize=16)
+    q = _q.Queue(maxsize=8)
     def run():
         async def go():
             from telethon import TelegramClient
@@ -1055,18 +1055,57 @@ def _tg_range_chunks(meta, start, length):
                     meta["chat_id"], ids=meta["message_id"])
                 if not msg or not msg.media:
                     raise RuntimeError("message not found")
-                left = length
-                async for chunk in client.iter_download(
-                        msg.media, offset=start,
-                        limit=length if length else None,
-                        chunk_size=512 * 1024):
-                    if left and len(chunk) > left:
-                        chunk = chunk[:left]
-                    q.put(chunk)
-                    if left:
-                        left -= len(chunk)
-                        if left <= 0:
-                            break
+                # Parallel 2 MiB segments (width 8): serial
+                # iter_download caps ~0.4-1.2 MB/s per connection
+                # (measured 2026-12-29); pipelined getFile segments
+                # match Oracle's parallel path (~5 MB/s). Segments
+                # delivered strictly in order, bounded memory
+                # width x 2 MiB + queue. Small ranges stay serial.
+                total = length or int(meta.get("size") or 0) - start
+                width = max(1, min(16, int(os.environ.get(
+                    "FL_PARALLEL_SEGMENTS") or 8)))
+                seg = 2 * 1024 * 1024
+                if total < 4 * 1024 * 1024 or width == 1:
+                    left = total
+                    async for chunk in client.iter_download(
+                            msg.media, offset=start,
+                            limit=total if total else None,
+                            chunk_size=1024 * 1024):
+                        if left and len(chunk) > left:
+                            chunk = chunk[:left]
+                        q.put(chunk)
+                        if left:
+                            left -= len(chunk)
+                            if left <= 0:
+                                break
+                else:
+                    async def fetch(off, ln):
+                        out = bytearray()
+                        async for chunk in client.iter_download(
+                                msg.media, offset=off, limit=ln,
+                                chunk_size=1024 * 1024):
+                            out += chunk[:ln - len(out)]
+                            if len(out) >= ln:
+                                break
+                        if len(out) < ln:
+                            raise IOError("short segment from Telegram")
+                        return bytes(out)
+                    offsets = list(range(start, start + total, seg))
+                    tasks, idx = {}, 0
+                    try:
+                        while idx < len(offsets):
+                            while len(tasks) < width and \
+                                    idx + len(tasks) < len(offsets):
+                                j = idx + len(tasks)
+                                off = offsets[j]
+                                tasks[j] = asyncio.ensure_future(fetch(
+                                    off, min(seg, start + total - off)))
+                            data = await tasks.pop(idx)
+                            idx += 1
+                            q.put(data)
+                    finally:
+                        for t in tasks.values():
+                            t.cancel()
             finally:
                 await client.disconnect()
         try:
